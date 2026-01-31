@@ -437,15 +437,10 @@ class BenchmarkRunner:
             log.error("PG недоступен")
             return False
 
-        # Объединяем базовые и аналитические запросы
         all_postgres_queries = {**POSTGRES_QUERIES, **POSTGRES_ANALYTICAL_QUERIES}
         
-        log.info(f"Доступно запросов PostgreSQL: {len(all_postgres_queries)}")
-        log.info(f"Конфигурация query_runs: {self.query_runs_config}")
-
         for qn in self.query_runs_config:
             if qn not in all_postgres_queries:
-                log.warning(f"Запрос {qn} из конфигурации не найден в PostgreSQL")
                 continue
                 
             qi = all_postgres_queries[qn]
@@ -453,24 +448,8 @@ class BenchmarkRunner:
             desc = qi.get("description", "")
             sql = qi["query"]
             
-            # Для аналитических запросов параметры не нужны
-            if qn in POSTGRES_ANALYTICAL_QUERIES:
-                params = []
-            else:
-                params = self._build_pg_params(qn, userA, userB)
+            params = self._build_pg_params(qn, userA, userB) if qn not in POSTGRES_ANALYTICAL_QUERIES else []
             
-            # Проверяем соответствие параметров и плейсхолдеров
-            placeholder_count = sql.count('%s')
-            if len(params) != placeholder_count:
-                log.warning(f"⚠️ Несоответствие параметров для {qn}: "
-                        f"ожидается {placeholder_count} плейсхолдеров, "
-                        f"передано {len(params)} параметров")
-                # Для безопасности пропускаем запрос, если параметры не совпадают
-                self.results["postgres"][qn] = self._pack_result(
-                    desc, [], 0, iterations
-                )
-                continue
-
             tqdm_desc = f"PG {qn} ({iterations} runs)"
             pbar = tqdm(total=iterations, desc=tqdm_desc, ncols=100)
 
@@ -479,7 +458,6 @@ class BenchmarkRunner:
 
             for i in range(iterations):
                 try:
-                    # Перед каждым запросом убедимся, что нет активной транзакции
                     try:
                         conn.rollback()
                     except:
@@ -500,40 +478,20 @@ class BenchmarkRunner:
                             if i == 0:
                                 results_count = cnt
                                 
+                            conn.commit()
+                            
                         except Exception as e:
                             log.error(f"PG {qn} SQL error (итерация {i+1}): {e}")
-                            # Пытаемся восстановить соединение
-                            try: 
-                                conn.rollback()
-                            except Exception as rollback_err:
-                                log.warning(f"Не удалось выполнить rollback: {rollback_err}")
-                                # Если rollback не помогает, переподключаемся
-                                try:
-                                    conn.close()
-                                except:
-                                    pass
-                                conn = self.connect_postgres()
-                                if conn is None:
-                                    log.error("Не удалось восстановить соединение с PostgreSQL")
-                                    pbar.close()
-                                    conn.close()
-                                    return False
-                            
+                            conn.rollback()
                             pbar.update(1)
                             continue
                     
                     t1 = time.perf_counter()
-                    times.append(t1 - t0)
-                    
-                    # Явный commit после успешного запроса (опционально)
-                    try:
-                        conn.commit()
-                    except:
-                        pass
+                    if i >= WARMUP_ITERATIONS:
+                        times.append(t1 - t0)
                         
                 except Exception as e:
                     log.error(f"PG {qn} общая ошибка (итерация {i+1}): {e}")
-                    # Пытаемся восстановить соединение
                     try:
                         conn.close()
                     except:
@@ -554,7 +512,6 @@ class BenchmarkRunner:
         except: 
             pass
         
-        log.info(f"Завершено запросов PostgreSQL: {list(self.results['postgres'].keys())}")
         return True
 
     def run_neo4j_benchmarks(self, userA, userB):
@@ -629,7 +586,7 @@ class BenchmarkRunner:
         if qn == "friend_recommendations":
             return [A, A, A]
         if qn == "shortest_path":
-            return [A, A, B, B]
+            return [A, A, B]
         return []
 
     def _build_neo_params(self, qn, A, B):

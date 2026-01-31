@@ -83,45 +83,42 @@ POSTGRES_QUERIES = {
 
     "shortest_path": {
         "query": """
-            WITH RECURSIVE 
-                forward(level, node, path) AS (
-                    SELECT 0, %s, CAST(%s AS TEXT)
-                    UNION ALL
-                    SELECT level + 1, f.friend_id, fw.path || ',' || f.friend_id
-                    FROM forward fw
-                    JOIN friendships f ON f.user_id = fw.node
-                    WHERE level < 4
-                ),
-                backward(level, node, path) AS (
-                    SELECT 0, %s, CAST(%s AS TEXT)
-                    UNION ALL
-                    SELECT level + 1, f.user_id, bw.path || ',' || f.user_id
-                    FROM backward bw
-                    JOIN friendships f ON f.friend_id = bw.node
-                    WHERE level < 4
-                ),
-                combined_paths AS (
-                    SELECT 
-                        fw.path || ',' || bw.path AS full_path,
-                        fw.level + bw.level AS depth
-                    FROM forward fw
-                    JOIN backward bw ON fw.node = bw.node
-                    WHERE fw.level + bw.level <= 4
-                    ORDER BY fw.level + bw.level
-                    LIMIT 1
+            WITH RECURSIVE bfs AS (
+                SELECT 
+                    %s::INT AS node,
+                    ARRAY[%s::INT] AS path,
+                    0 AS depth
+                UNION ALL
+                SELECT
+                    CASE 
+                        WHEN f.user_id = bfs.node THEN f.friend_id
+                        ELSE f.user_id
+                    END AS node,
+                    bfs.path || 
+                    CASE 
+                        WHEN f.user_id = bfs.node THEN f.friend_id
+                        ELSE f.user_id
+                    END,
+                    bfs.depth + 1
+                FROM bfs
+                JOIN friendships f
+                    ON f.user_id = bfs.node
+                    OR f.friend_id = bfs.node
+                WHERE bfs.depth < 4
+                AND NOT (
+                    CASE 
+                        WHEN f.user_id = bfs.node THEN f.friend_id
+                        ELSE f.user_id
+                    END = ANY(bfs.path)
                 )
-            SELECT 
-                CASE 
-                    WHEN full_path IS NOT NULL THEN
-                        -- Разбиваем путь на массив ID
-                        CASE 
-                            WHEN depth = 0 THEN '[' || REPLACE(full_path, ',', ',') || ']'
-                            ELSE '[' || full_path || ']'
-                        END
-                    ELSE '[]'
-                END AS path,
-                COALESCE(depth, -1) AS depth
-            FROM combined_paths;
+            )
+            SELECT
+                path,
+                depth
+            FROM bfs
+            WHERE node = %s
+            ORDER BY depth
+            LIMIT 1;
         """,
         "description": "Поиск кратчайшего пути между двумя пользователями (до глубины 4)"
     }

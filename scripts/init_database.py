@@ -111,7 +111,6 @@ class PostgresInitializer:
                         ("idx_users_age_not_null", "CREATE INDEX idx_users_age_not_null ON users(age) WHERE age IS NOT NULL;"),
                         
                         # Специальные индексы
-                        ("idx_friendships_both_directions", "CREATE INDEX idx_friendships_composite_search ON friendships USING btree(LEAST(user_id, friend_id), GREATEST(user_id, friend_id));"),
                         ("idx_friendships_since_brin", "CREATE INDEX idx_friendships_since_brin ON friendships USING brin(since);")
                     ]
 
@@ -180,6 +179,17 @@ class Neo4jInitializer:
                     ("user_city_age_index", """
                         CREATE INDEX user_city_age_index IF NOT EXISTS 
                         FOR (u:User) ON (u.city, u.age);
+                    """),
+
+                    ("user_id_composite", """
+                        CREATE INDEX user_id_composite IF NOT EXISTS
+                        FOR (u:User) ON (u.user_id, u.city, u.registration_date);
+                    """),
+
+                    ("user_age_range", """
+                        CREATE INDEX user_age_range IF NOT EXISTS
+                        FOR (u:User) ON (u.age)
+                        WHERE u.age >= 18 AND u.age <= 65;
                     """)
                 ]
 
