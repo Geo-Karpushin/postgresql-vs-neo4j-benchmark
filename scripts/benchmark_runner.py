@@ -598,7 +598,7 @@ class BenchmarkRunner:
                     t0 = time.perf_counter()
             
                     with conn.cursor() as cur:
-                        cur.execute(sql, params, timeout=300)
+                        cur.execute(sql, params)
                         count = 0
                         for row in cur:
                             count += 1
@@ -672,7 +672,7 @@ class BenchmarkRunner:
                     
                     t0 = time.perf_counter()
                                 
-                    result = session.run(query, params, timeout=300)
+                    result = session.run(query, params)
                     count = 0
                     for record in result:
                         count += 1

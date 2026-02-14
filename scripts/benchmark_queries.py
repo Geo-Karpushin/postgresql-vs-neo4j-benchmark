@@ -148,7 +148,7 @@ NEO4J_QUERIES = {
 
     "friends_of_friends": {
         "query": """
-            CALL {
+            CALL () {
                 MATCH (u:User {user_id: $user_id})
                 RETURN u
             }
@@ -335,7 +335,7 @@ NEO4J_ANALYTICAL_QUERIES = {
             WITH u1
             MATCH (u1)-[:FRIENDS_WITH]-(u2:User)
             WHERE u2.age IS NOT NULL
-            AND elementId(u1) < elementId(u2)  -- 替换 id() 为 elementId()
+            AND elementId(u1) < elementId(u2)
             WITH 
                 CASE
                     WHEN abs(u1.age - u2.age) <= 1 THEN '0-1 год'
