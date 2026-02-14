@@ -1,0 +1,12 @@
+{
+  "simple_friends": 7,
+  "friends_of_friends": 7,
+  "mutual_friends": 7,
+  "friend_recommendations": 7,
+  "shortest_path": 5,
+  "cohort_analysis": 5,
+  "social_cities": 5,
+  "age_gap_analysis": 5,
+  "network_growth": 5,
+  "age_clustering": 5
+}

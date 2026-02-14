@@ -1,5 +1,5 @@
 import pandas as pd
-df = pd.read_csv("generated/very-small/friendships.csv")
+df = pd.read_csv("generated/friendships.csv")
 print(f"Строк: {len(df):,}")
 print(f"Первые 100 строк:")
 print(df.head())

@@ -1,37 +1,41 @@
 POSTGRES_QUERIES = {
     "simple_friends": {
         "query": """
-            SELECT DISTINCT 
-                CASE WHEN user_id = %s THEN friend_id ELSE user_id END AS friend_id
-            FROM friendships 
-            WHERE user_id = %s OR friend_id = %s
+            SELECT friend_id FROM friendships WHERE user_id = %s
+            UNION ALL
+            SELECT user_id FROM friendships WHERE friend_id = %s;
         """,
         "description": "Получение всех прямых друзей пользователя (1-hop, ненаправленный граф)"
     },
 
     "friends_of_friends": {
         "query": """
-            WITH direct_friends AS (
-                SELECT DISTINCT 
-                    CASE WHEN user_id = %s THEN friend_id ELSE user_id END AS friend
-                FROM friendships 
-                WHERE user_id = %s OR friend_id = %s
+            WITH direct_friends AS MATERIALIZED (
+                SELECT friend_id AS friend FROM friendships WHERE user_id = %s
+                UNION
+                SELECT user_id AS friend FROM friendships WHERE friend_id = %s
             )
-            SELECT DISTINCT
-                CASE 
-                    WHEN f.user_id = df.friend THEN f.friend_id 
-                    ELSE f.user_id 
-                END AS fof
-            FROM direct_friends df
-            JOIN friendships f ON f.user_id = df.friend OR f.friend_id = df.friend
-            WHERE CASE 
-                    WHEN f.user_id = df.friend THEN f.friend_id 
-                    ELSE f.user_id 
-                END != %s
-                AND CASE 
-                    WHEN f.user_id = df.friend THEN f.friend_id 
-                    ELSE f.user_id 
-                END NOT IN (SELECT friend FROM direct_friends)
+            SELECT DISTINCT friend_id AS fof
+            FROM friendships f
+            WHERE EXISTS (
+                SELECT 1 FROM direct_friends df WHERE df.friend = f.user_id
+            )
+            AND friend_id != %s
+            AND NOT EXISTS (
+                SELECT 1 FROM direct_friends df WHERE df.friend = f.friend_id
+            )
+
+            UNION
+
+            SELECT DISTINCT user_id AS fof
+            FROM friendships f
+            WHERE EXISTS (
+                SELECT 1 FROM direct_friends df WHERE df.friend = f.friend_id
+            )
+            AND user_id != %s
+            AND NOT EXISTS (
+                SELECT 1 FROM direct_friends df WHERE df.friend = f.user_id
+            );
         """,
         "description": "Поиск друзей друзей пользователя (2-hop), исключая прямые связи"
     },
@@ -52,31 +56,40 @@ POSTGRES_QUERIES = {
             )
             SELECT a.friend AS mutual
             FROM a_friends a
-            INNER JOIN b_friends b ON a.friend = b.friend
+            INNER JOIN b_friends b ON a.friend = b.friend;
         """,
         "description": "Поиск общих друзей для пары пользователей"
     },
 
     "friend_recommendations": {
         "query": """
-            WITH all_friends AS (
-                SELECT friend_id AS fid FROM friendships WHERE user_id = %s
-                UNION ALL
-                SELECT user_id AS fid FROM friendships WHERE friend_id = %s
+            WITH user_friends AS MATERIALIZED (
+                SELECT DISTINCT 
+                    CASE WHEN user_id = %s THEN friend_id ELSE user_id END AS friend
+                FROM friendships 
+                WHERE user_id = %s OR friend_id = %s
             ),
-            fof AS (
+            friend_connections AS (
                 SELECT 
-                    CASE WHEN f2.user_id = f1.fid THEN f2.friend_id ELSE f2.user_id END AS cand
-                FROM all_friends f1
-                JOIN friendships f2 ON f1.fid = f2.user_id OR f1.fid = f2.friend_id
+                    uf.friend AS user_friend_id,
+                    CASE 
+                        WHEN f.user_id = uf.friend THEN f.friend_id
+                        ELSE f.user_id
+                    END AS other_person_id
+                FROM user_friends uf
+                JOIN friendships f ON f.user_id = uf.friend OR f.friend_id = uf.friend
+                WHERE CASE 
+                        WHEN f.user_id = uf.friend THEN f.friend_id
+                        ELSE f.user_id
+                    END != %s
             )
-            SELECT cand, COUNT(*) AS common_friends
-            FROM fof
-            WHERE cand <> %s
-            AND cand NOT IN (SELECT fid FROM all_friends)
-            GROUP BY cand
-            ORDER BY common_friends DESC
-            LIMIT 10
+            SELECT 
+                other_person_id AS candidate,
+                COUNT(DISTINCT user_friend_id) AS common_friends
+            FROM friend_connections
+            WHERE other_person_id NOT IN (SELECT friend FROM user_friends)
+            GROUP BY other_person_id
+            ORDER BY common_friends DESC;
         """,
         "description": "Рекомендации новых друзей на основе числа общих друзей"
     },
@@ -87,36 +100,36 @@ POSTGRES_QUERIES = {
                 SELECT 
                     %s::INT AS node,
                     ARRAY[%s::INT] AS path,
-                    0 AS depth
+                    0 AS depth,
+                    FALSE as is_target
                 UNION ALL
                 SELECT
-                    CASE 
-                        WHEN f.user_id = bfs.node THEN f.friend_id
-                        ELSE f.user_id
-                    END AS node,
-                    bfs.path || 
-                    CASE 
-                        WHEN f.user_id = bfs.node THEN f.friend_id
-                        ELSE f.user_id
-                    END,
-                    bfs.depth + 1
+                    new_node,
+                    bfs.path || new_node,
+                    bfs.depth + 1,
+                    new_node = %s
                 FROM bfs
-                JOIN friendships f
-                    ON f.user_id = bfs.node
-                    OR f.friend_id = bfs.node
+                CROSS JOIN LATERAL (
+                    SELECT DISTINCT
+                        CASE 
+                            WHEN f.user_id = bfs.node THEN f.friend_id
+                            ELSE f.user_id
+                        END as new_node
+                    FROM friendships f
+                    WHERE (f.user_id = bfs.node OR f.friend_id = bfs.node)
+                        AND NOT (
+                            CASE 
+                                WHEN f.user_id = bfs.node THEN f.friend_id
+                                ELSE f.user_id
+                            END = ANY(bfs.path)
+                        )
+                        AND NOT bfs.is_target
+                ) next_nodes
                 WHERE bfs.depth < 4
-                AND NOT (
-                    CASE 
-                        WHEN f.user_id = bfs.node THEN f.friend_id
-                        ELSE f.user_id
-                    END = ANY(bfs.path)
-                )
             )
-            SELECT
-                path,
-                depth
+            SELECT path, depth
             FROM bfs
-            WHERE node = %s
+            WHERE is_target = TRUE
             ORDER BY depth
             LIMIT 1;
         """,
@@ -127,20 +140,22 @@ POSTGRES_QUERIES = {
 NEO4J_QUERIES = {
     "simple_friends": {
         "query": """
-            MATCH (u:User {user_id: $user_id})-[:FRIENDS_WITH]-(friend:User)
-            RETURN friend.user_id AS friend_id
+            PROFILE MATCH (u:User {user_id: $user_id})-[:FRIENDS_WITH]-(friend:User)
+            RETURN friend.user_id AS friend_id;
         """,
         "description": "Получение всех прямых друзей пользователя (1-hop, ненаправленный граф)"
     },
 
     "friends_of_friends": {
         "query": """
-            MATCH (u:User {user_id: $user_id})-[:FRIENDS_WITH]-(f1:User)
-            WITH u, collect(f1) AS direct_friends
-            UNWIND direct_friends AS friend
-            MATCH (friend)-[:FRIENDS_WITH]-(f2:User)
-            WHERE f2 <> u AND NOT f2 IN direct_friends
-            RETURN DISTINCT f2.user_id AS fof
+            CALL {
+                MATCH (u:User {user_id: $user_id})
+                RETURN u
+            }
+            WITH u
+            MATCH (u)-[:FRIENDS_WITH]-(f1)-[:FRIENDS_WITH]-(f2:User)
+            WHERE f2 <> u AND NOT (u)-[:FRIENDS_WITH]-(f2)
+            RETURN DISTINCT f2.user_id AS fof;
         """,
         "description": "Поиск друзей друзей пользователя (2-hop), исключая прямые связи"
     },
@@ -148,22 +163,18 @@ NEO4J_QUERIES = {
     "mutual_friends": {
         "query": """
             MATCH (a:User {user_id: $userA})-[:FRIENDS_WITH]-(friend:User)-[:FRIENDS_WITH]-(b:User {user_id: $userB})
-            RETURN friend.user_id AS mutual
+            RETURN friend.user_id AS mutual;
         """,
         "description": "Поиск общих друзей для пары пользователей"
     },
 
     "friend_recommendations": {
         "query": """
-            MATCH (me:User {user_id: $user_id})-[:FRIENDS_WITH]-(friend:User)
-            WITH me, collect(friend) AS my_friends
-            UNWIND my_friends AS friend
-            MATCH (friend)-[:FRIENDS_WITH]-(recommendation:User)
-            WHERE recommendation <> me AND NOT recommendation IN my_friends
-            WITH recommendation, count(friend) AS common_friends
+            MATCH (me:User {user_id: $user_id})-[:FRIENDS_WITH]-(friend:User)-[:FRIENDS_WITH]-(candidate:User)
+            WHERE candidate <> me AND NOT (me)-[:FRIENDS_WITH]-(candidate)
+            WITH candidate, count(DISTINCT friend) AS common_friends
             ORDER BY common_friends DESC
-            LIMIT 10
-            RETURN recommendation.user_id AS candidate, common_friends
+            RETURN candidate.user_id AS candidate, common_friends;
         """,
         "description": "Рекомендации новых друзей на основе количества общих соседей"
     },
@@ -175,7 +186,7 @@ NEO4J_QUERIES = {
             MATCH path = shortestPath((start)-[:FRIENDS_WITH*..4]-(end))
             RETURN [node IN nodes(path) | node.user_id] AS path, 
                    length(path) AS depth
-            LIMIT 1
+            LIMIT 1;
         """,
         "description": "Поиск кратчайшего пути между двумя пользователями в графе (глубина до 4)"
     }
@@ -318,40 +329,44 @@ NEO4J_ANALYTICAL_QUERIES = {
 
     "age_gap_analysis": {
         "query": """
-            MATCH (u1:User)-[:FRIENDS_WITH]-(u2:User)
-            WHERE u1.age IS NOT NULL AND u2.age IS NOT NULL
+            MATCH (u1:User)
+            USING INDEX u1:User(age)
+            WHERE u1.age IS NOT NULL
+            WITH u1
+            MATCH (u1)-[:FRIENDS_WITH]-(u2:User)
+            WHERE u2.age IS NOT NULL
+            AND elementId(u1) < elementId(u2)  -- 替换 id() 为 elementId()
             WITH 
-                CASE 
+                CASE
                     WHEN abs(u1.age - u2.age) <= 1 THEN '0-1 год'
                     WHEN abs(u1.age - u2.age) <= 5 THEN '2-5 лет'
                     WHEN abs(u1.age - u2.age) <= 10 THEN '6-10 лет'
                     ELSE '>10 лет'
                 END AS age_category
-            RETURN 
-                age_category,
-                count(*) AS count
-            ORDER BY 
+            RETURN age_category, count(*) * 2 AS count
+            ORDER BY
                 CASE age_category
                     WHEN '0-1 год' THEN 1
                     WHEN '2-5 лет' THEN 2
                     WHEN '6-10 лет' THEN 3
                     ELSE 4
-                END
+                END;
         """,
         "description": "Распределение дружеских связей по возрастной разнице пользователей"
     },
 
     "network_growth": {
         "query": """
+            WITH date() - duration('P2Y') as two_years_ago
             MATCH ()-[r:FRIENDS_WITH]-()
             WHERE r.since IS NOT NULL
-            AND r.since.year >= date().year - 2
-            RETURN 
+            AND r.since >= two_years_ago
+            RETURN
                 r.since.year AS year,
                 r.since.month AS month,
                 count(r) AS new_friendships
             ORDER BY year, month
-            LIMIT 12
+            LIMIT 24;
         """,
         "description": "Динамика роста количества дружеских связей по месяцам за 2 года"
     },
@@ -360,15 +375,17 @@ NEO4J_ANALYTICAL_QUERIES = {
         "query": """
             MATCH (u:User)
             WHERE u.age IS NOT NULL
-            WITH u, toInteger(floor(u.age / 10)) * 10 AS age_group
-            OPTIONAL MATCH (u)-[:FRIENDS_WITH]-(friend:User)
-            WITH age_group, u, count(friend) AS degree
+            WITH u, count { (u)-[:FRIENDS_WITH]-() } AS degree
             WHERE degree >= 2
+            WITH 
+                u, 
+                degree,
+                toInteger(floor(u.age / 10)) * 10 AS age_group
             RETURN 
                 age_group,
-                count(DISTINCT u) AS users_count,
+                count(u) AS users_count,
                 avg(1.0 * (degree - 1) / degree) AS clustering_estimate
-            ORDER BY age_group
+            ORDER BY age_group;
         """,
         "description": "Коэффициент кластеризации пользователей по возрастным группам"
     }

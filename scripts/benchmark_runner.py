@@ -73,8 +73,8 @@ class EfficiencyCalculator:
                     "postgres_time_ms": round(pg_avg * 1000, 2),
                     "neo4j_time_ms": round(neo_avg * 1000, 2),
                     "significance": significance,
-                    "result_count_pg": pg_results[query].get("results_count", 0),
-                    "result_count_neo": neo_results[query].get("results_count", 0)
+                    "result_count_pg": pg_results[query].get("avg_results_count", 0),
+                    "result_count_neo": neo_results[query].get("avg_results_count", 0)
                 }
         
         # Расчет общих коэффициентов
@@ -253,28 +253,186 @@ class DatabaseMetricsCollector:
         return metrics
 
 
+class UserPairManager:
+    """Менеджер для работы с парами пользователей"""
+    
+    def __init__(self):
+        self.user_pairs = {}  # {query_name: [(userA, userB), ...]}
+        self.pair_statistics = {
+            "total_generated": 0,
+            "unique_pairs": 0,
+            "generation_time": 0,
+            "source": "neo4j"
+        }
+    
+    def generate_user_pairs_with_neo4j(self, driver, query_runs_config, seed=None):
+        """
+        Генерирует пары пользователей для всех итераций через Neo4j
+        
+        Args:
+            driver: драйвер Neo4j
+            query_runs_config: конфигурация запросов и количества итераций
+            seed: начальное значение для случайных чисел
+        """
+        start_time = time.time()
+        
+        if seed is not None:
+            # Используем seed только для инициализации Python random
+            random.seed(seed)
+            log.info(f"Используется seed: {seed}")
+        
+        log.info("🎲 Генерация пользовательских пар через Neo4j...")
+        
+        # Сначала получим список всех пользователей с друзьями для быстрого доступа
+        user_pool = self._get_users_with_friends_neo4j(driver)
+        
+        if not user_pool or len(user_pool) < 2:
+            log.error("Недостаточно пользователей с друзьями в Neo4j")
+            return False
+        
+        log.info(f"Найдено {len(user_pool)} пользователей с друзьями")
+        
+        all_generated_pairs = set()
+        
+        for query_name, iterations in query_runs_config.items():
+            # Пропускаем аналитические запросы - им не нужны пользователи
+            if query_name in NEO4J_ANALYTICAL_QUERIES:
+                continue
+                
+            pairs = []
+            
+            for i in range(iterations):
+                # Генерируем уникальную пару для каждой итерации
+                max_attempts = 10
+                attempt = 0
+                
+                while attempt < max_attempts:
+                    # Выбираем случайного пользователя A из пула
+                    userA = random.choice(user_pool)
+                    
+                    # Для некоторых запросов нужны специфические условия:
+                    if query_name == "mutual_friends":
+                        # Для mutual_friends ищем пользователя B, который имеет хотя бы одного общего друга с A
+                        userB = self._find_user_with_common_friend(driver, userA, user_pool)
+                        if userB:
+                            pair = (userA, userB)
+                            break
+                    elif query_name == "shortest_path":
+                        # Для shortest_path ищем пользователя B, который не является непосредственным другом A
+                        userB = self._find_non_direct_friend(driver, userA, user_pool)
+                        if userB:
+                            pair = (userA, userB)
+                            break
+                    else:
+                        # Для остальных запросов берем любого другого пользователя
+                        candidates = [uid for uid in user_pool if uid != userA]
+                        if candidates:
+                            userB = random.choice(candidates)
+                            pair = (userA, userB)
+                            break
+                    
+                    attempt += 1
+                
+                if attempt >= max_attempts:
+                    # Если не нашли подходящую пару, берем любую
+                    candidates = [uid for uid in user_pool if uid != userA]
+                    userB = random.choice(candidates) if candidates else (userA + 1 if userA > 1 else 2)
+                    pair = (userA, userB)
+                
+                pairs.append(pair)
+                all_generated_pairs.add(pair)
+            
+            self.user_pairs[query_name] = pairs
+            log.debug(f"  {query_name}: {iterations} пар сгенерировано")
+        
+        # Подсчитываем общую статистику
+        self.pair_statistics["total_generated"] = sum(len(pairs) for pairs in self.user_pairs.values())
+        self.pair_statistics["unique_pairs"] = len(all_generated_pairs)
+        self.pair_statistics["generation_time"] = time.time() - start_time
+        
+        log.info(f"✅ Сгенерировано {self.pair_statistics['total_generated']} пар пользователей "
+                f"({self.pair_statistics['unique_pairs']} уникальных) за {self.pair_statistics['generation_time']:.2f} сек")
+        return True
+    
+    def _get_users_with_friends_neo4j(self, driver):
+        """Получает список пользователей, у которых есть друзья"""
+        try:
+            with driver.session() as session:
+                result = session.run("""
+                    MATCH (u:User)-[:FRIENDS_WITH]-()
+                    RETURN DISTINCT u.user_id as user_id
+                    LIMIT 10000;
+                """)
+                users = [record["user_id"] for record in result]
+                return users
+        except Exception as e:
+            log.error(f"Ошибка получения пользователей из Neo4j: {e}")
+            return []
+    
+    def _find_user_with_common_friend(self, driver, userA, user_pool):
+        """Находит пользователя, который имеет общего друга с userA"""
+        try:
+            with driver.session() as session:
+                # Ищем пользователей, у которых есть общий друг с userA
+                result = session.run("""
+                    MATCH (a:User {user_id: $userA})-[:FRIENDS_WITH]-(f:User)-[:FRIENDS_WITH]-(b:User)
+                    WHERE a <> b
+                    AND NOT (a)-[:FRIENDS_WITH]-(b)
+                    RETURN DISTINCT b.user_id as user_id
+                    LIMIT 20
+                """, userA=userA)
+                
+                candidates = [record["user_id"] for record in result]
+                
+                # Фильтруем кандидатов по user_pool
+                candidates = [uid for uid in candidates if uid in user_pool]
+                
+                if candidates:
+                    return random.choice(candidates)
+                return None
+        except Exception as e:
+            log.debug(f"Ошибка поиска пользователя с общим другом: {e}")
+            return None
+    
+    def _find_non_direct_friend(self, driver, userA, user_pool):
+        """Находит пользователя, который не является непосредственным другом userA"""
+        try:
+            with driver.session() as session:
+                # Получаем непосредственных друзей userA
+                result = session.run("""
+                    MATCH (a:User {user_id: $userA})-[:FRIENDS_WITH]-(f:User)
+                    RETURN f.user_id as friend_id
+                """, userA=userA)
+                
+                direct_friends = set(record["friend_id"] for record in result)
+                
+                # Ищем пользователя, который не является другом и есть в пуле
+                candidates = [uid for uid in user_pool if uid != userA and uid not in direct_friends]
+                
+                if candidates:
+                    return random.choice(candidates)
+                return None
+        except Exception as e:
+            log.debug(f"Ошибка поиска непрямого друга: {e}")
+            return None
+    
+    def get_user_pair(self, query_name, iteration):
+        """Возвращает пару пользователей для конкретного запроса и итерации"""
+        if query_name not in self.user_pairs:
+            return 1, 2  # Значения по умолчанию
+        if iteration < len(self.user_pairs[query_name]):
+            return self.user_pairs[query_name][iteration]
+        return 1, 2
+
+
 class BenchmarkRunner:
     def __init__(self, dataset="unknown", config=None, docker_config="medium"):
         self.dataset = dataset
         self.docker_config = docker_config
-        self.config = config or {}
         
-        # ВАЖНО: теперь config может содержать ТОЛЬКО query_runs
-        # dataset-size будем получать из метрик базы данных
-        
-        # Извлекаем настройки из конфига
-        self.dataset_size_config = {
-            "users": 0,  # Будет заполнено из метрик
-            "avg_friends": 0,  # Будет заполнено из метрик
-            "iterations": 1  # По умолчанию
-        }
-        
-        # Все запросы теперь в едином конфиге query_runs
-        self.query_runs_config = config or {}  # Теперь config = query_runs
-        
-        # Для обратной совместимости: если query_runs пуст, используем значения по умолчанию
+        # Конфигурация тестов
+        self.query_runs_config = config or {}
         if not self.query_runs_config:
-            log.warning("Конфигурация query_runs пуста, используются значения по умолчанию")
             self.query_runs_config = self._get_default_query_config()
         
         log.info(f"Конфигурация запуска запросов: {self.query_runs_config}")
@@ -288,11 +446,18 @@ class BenchmarkRunner:
                 "dataset": dataset,
                 "docker_config": docker_config,
                 "timestamp": time.time(),
-                "database_metrics": {}
+                "database_metrics": {},
+                "testing_methodology": {
+                    "user_selection": "neo4j_generated_same_pairs_both_dbs",
+                    "cache_avoidance": "different_pairs_per_iteration",
+                    "warmup_iterations": WARMUP_ITERATIONS,
+                    "user_pair_generation": "neo4j_optimized"
+                }
             }
         }
         self.efficiency_calculator = EfficiencyCalculator()
         self.metrics_collector = DatabaseMetricsCollector()
+        self.user_pair_manager = UserPairManager()
 
     def _get_default_query_config(self):
         """Возвращает конфигурацию запросов по умолчанию"""
@@ -352,85 +517,46 @@ class BenchmarkRunner:
         # Сохраняем метрики в результаты
         self.results["metadata"]["database_metrics"] = self.database_metrics
         
-        # Обновляем dataset_size_config из метрик
-        if "postgres" in self.database_metrics:
-            pg_metrics = self.database_metrics["postgres"]
-            self.dataset_size_config["users"] = pg_metrics.get("users_count", 0)
-            self.dataset_size_config["avg_friends"] = pg_metrics.get("avg_friends_per_user", 0)
-            log.info(f"📈 PostgreSQL: {pg_metrics.get('users_count', 0):,} пользователей, "
-                    f"{pg_metrics.get('friendships_count', 0):,} связей, "
-                    f"в среднем {pg_metrics.get('avg_friends_per_user', 0):.1f} друзей на пользователя")
+        log.info("✅ Метрики баз данных собраны")
+
+    def generate_user_pairs(self, seed=None):
+        """Генерирует пары пользователей для всех тестов через Neo4j"""
+        log.info("🎲 Генерация пользовательских пар через Neo4j...")
         
-        elif "neo4j" in self.database_metrics:
-            neo_metrics = self.database_metrics["neo4j"]
-            self.dataset_size_config["users"] = neo_metrics.get("users_count", 0)
-            self.dataset_size_config["avg_friends"] = neo_metrics.get("avg_friends_per_user", 0)
-            log.info(f"📈 Neo4j: {neo_metrics.get('users_count', 0):,} пользователей, "
-                    f"{neo_metrics.get('friendships_count', 0):,} связей")
+        neo_driver = self.connect_neo4j()
+        if not neo_driver:
+            log.error("Не удалось подключиться к Neo4j для генерации пар")
+            return False
+        
+        success = self.user_pair_manager.generate_user_pairs_with_neo4j(
+            neo_driver, 
+            self.query_runs_config,
+            seed
+        )
+        
+        neo_driver.close()
+        
+        if success:
+            # Сохраняем информацию о парах в метаданные
+            pair_stats = {}
+            for query_name, pairs in self.user_pair_manager.user_pairs.items():
+                pair_stats[query_name] = {
+                    "total_pairs": len(pairs),
+                    "unique_pairs": len(set(pairs)),
+                    "sample_pairs": pairs[:3]  # Примеры первых пар
+                }
+            
+            # Добавляем общую статистику
+            pair_stats["_statistics"] = self.user_pair_manager.pair_statistics
+            
+            self.results["metadata"]["user_pairs"] = pair_stats
+            log.info("✅ Пары пользователей сгенерированы через Neo4j")
+            return True
+        else:
+            log.error("❌ Не удалось сгенерировать пары пользователей")
+            return False
 
-    def _count_candidates(self, conn, sql):
-        try:
-            with conn.cursor() as cur:
-                cur.execute(f"SELECT COUNT(*) FROM ({sql}) t")
-                r = cur.fetchone()
-                try: conn.rollback()
-                except: pass
-                return int(r[0]) if r else 0
-        except:
-            try: conn.rollback()
-            except: pass
-            return 0
-
-    def _select_candidate_by_offset(self, conn, sql, offset):
-        try:
-            with conn.cursor() as cur:
-                cur.execute(f"SELECT node FROM ({sql}) t LIMIT 1 OFFSET {offset}")
-                r = cur.fetchone()
-                try: conn.rollback()
-                except: pass
-                return r[0] if r else None
-        except:
-            try: conn.rollback()
-            except: pass
-            return None
-
-    def _pick_two_users_from_pg(self, conn, seed=None, attempts=30):
-        if seed is not None:
-            random.seed(seed)
-
-        try:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT user_id FROM users 
-                    WHERE user_id IN (SELECT user_id FROM friendships)
-                    ORDER BY random() 
-                    LIMIT 1
-                """)
-                result = cur.fetchone()
-                userA = result[0] if result else 1
-                
-                cur.execute("""
-                    SELECT user_id FROM users 
-                    WHERE user_id != %s 
-                    AND user_id NOT IN (
-                        SELECT friend_id FROM friendships WHERE user_id = %s
-                        UNION 
-                        SELECT user_id FROM friendships WHERE friend_id = %s
-                    )
-                    ORDER BY random() 
-                    LIMIT 1
-                """, (userA, userA, userA))
-                
-                result = cur.fetchone()
-                userB = result[0] if result else (userA + 1 if userA > 1 else 2)
-                
-                return userA, userB
-                
-        except Exception as e:
-            log.warning("Ошибка выбора пользователей: %s, используем 1,2", e)
-            return 1, 2
-
-    def run_postgres_benchmarks(self, userA, userB):
+    def run_postgres_benchmarks(self):
         """Запуск всех запросов PostgreSQL (базовых и аналитических)"""
         conn = self.connect_postgres()
         if conn is None:
@@ -448,50 +574,44 @@ class BenchmarkRunner:
             desc = qi.get("description", "")
             sql = qi["query"]
             
-            params = self._build_pg_params(qn, userA, userB) if qn not in POSTGRES_ANALYTICAL_QUERIES else []
-            
             tqdm_desc = f"PG {qn} ({iterations} runs)"
             pbar = tqdm(total=iterations, desc=tqdm_desc, ncols=100)
 
             times = []
-            results_count = 0
+            results_counts = []
 
             for i in range(iterations):
                 try:
+                    # Для аналитических запросов параметры не нужны
+                    if qn in POSTGRES_ANALYTICAL_QUERIES:
+                        params = []
+                    else:
+                        # Для графовых запросов используем заранее сгенерированную пару из Neo4j
+                        userA, userB = self.user_pair_manager.get_user_pair(qn, i)
+                        params = self._build_pg_params(qn, userA, userB)
+                    
                     try:
-                        conn.rollback()
+                        conn.rollback()  # Очищаем кеш соединения
                     except:
                         pass
                     
                     t0 = time.perf_counter()
-
+            
                     with conn.cursor() as cur:
-                        try:
-                            cur.execute(sql, params)
-                            cnt = 0
-                            while True:
-                                batch = cur.fetchmany(BATCH_SIZE)
-                                if not batch:
-                                    break
-                                cnt += len(batch)
+                        cur.execute(sql, params, timeout=300)
+                        count = 0
+                        for row in cur:
+                            count += 1
                             
-                            if i == 0:
-                                results_count = cnt
-                                
-                            conn.commit()
-                            
-                        except Exception as e:
-                            log.error(f"PG {qn} SQL error (итерация {i+1}): {e}")
-                            conn.rollback()
-                            pbar.update(1)
-                            continue
-                    
                     t1 = time.perf_counter()
+                    
                     if i >= WARMUP_ITERATIONS:
                         times.append(t1 - t0)
-                        
+                    
+                    results_counts.append(count)
+                                
                 except Exception as e:
-                    log.error(f"PG {qn} общая ошибка (итерация {i+1}): {e}")
+                    log.error(f"PG {qn} ошибка (итерация {i+1}): {e}")
                     try:
                         conn.close()
                     except:
@@ -505,7 +625,10 @@ class BenchmarkRunner:
                 pbar.update(1)
 
             pbar.close()
-            self.results["postgres"][qn] = self._pack_result(desc, times, results_count, iterations)
+            
+            self.results["postgres"][qn] = self._pack_result(
+                desc, times, sum(results_counts) / len(results_counts) if results_counts else 0, iterations
+            )
 
         try: 
             conn.close()
@@ -514,7 +637,8 @@ class BenchmarkRunner:
         
         return True
 
-    def run_neo4j_benchmarks(self, userA, userB):
+    def run_neo4j_benchmarks(self):
+        """Запуск всех запросов Neo4j (базовых и аналитических)"""
         driver = self.connect_neo4j()
         if driver is None:
             log.error("Neo4j недоступен")
@@ -530,39 +654,38 @@ class BenchmarkRunner:
             iterations = self.query_runs_config.get(qn, 1)
             query = qi["query"]
             
-            if qn in NEO4J_ANALYTICAL_QUERIES:
-                params = {}
-            else:
-                params = self._build_neo_params(qn, userA, userB)
-            
             pbar = tqdm(total=iterations, desc=f"Neo4j {qn}", ncols=100)
             times = []
-            results_count = 0
+            results_counts = []
             
-            # Создаем сессию один раз для всех итераций (если возможно)
             session = driver.session()
             
             for i in range(iterations):
-                try:
-                    t0 = time.perf_counter()
+                try:                    
+                    # Для аналитических запросов параметры не нужны
+                    if qn in NEO4J_ANALYTICAL_QUERIES:
+                        params = {}
+                    else:
+                        # Для графовых запросов используем ТУ ЖЕ САМУЮ пару, что и в PostgreSQL
+                        userA, userB = self.user_pair_manager.get_user_pair(qn, i)
+                        params = self._build_neo_params(qn, userA, userB)
                     
-                    # Используем consume() для быстрого получения всех результатов
-                    # без обработки в Python
-                    result = session.run(query, params)
-                    result.consume()  # Получаем результаты, но не обрабатываем
+                    t0 = time.perf_counter()
+                                
+                    result = session.run(query, params, timeout=300)
+                    count = 0
+                    for record in result:
+                        count += 1
                     
                     t1 = time.perf_counter()
                     
-                    # Для подсчета строк выполняем отдельный запрос (только для первой итерации)
-                    if i == 0:
-                        count_result = session.run(query, params)
-                        results_count = sum(1 for _ in count_result)
+                    results_counts.append(count)
                     
                     if i >= WARMUP_ITERATIONS:
                         times.append(t1 - t0)
-                    
+
                 except Exception as e:
-                    log.error("Neo4j %s error: %s", qn, e)
+                    log.error("Neo4j %s ошибка (итерация %d): %s", qn, i+1, e)
                 
                 pbar.update(1)
             
@@ -570,7 +693,10 @@ class BenchmarkRunner:
             pbar.close()
             
             self.results["neo4j"][qn] = self._pack_result(
-                qi.get("description", ""), times, results_count, iterations
+                qi.get("description", ""), 
+                times, 
+                sum(results_counts) / len(results_counts) if results_counts else 0, 
+                iterations
             )
         
         driver.close()
@@ -578,13 +704,13 @@ class BenchmarkRunner:
 
     def _build_pg_params(self, qn, A, B):
         if qn == "simple_friends":
-            return [A, A, A]
+            return [A, A]
         if qn == "friends_of_friends":
             return [A, A, A, A]
         if qn == "mutual_friends":
             return [A, A, A, B, B, B]
         if qn == "friend_recommendations":
-            return [A, A, A]
+            return [A, A, A, A]
         if qn == "shortest_path":
             return [A, A, B]
         return []
@@ -602,7 +728,7 @@ class BenchmarkRunner:
             return {"userA": A, "userB": B}
         return {}
 
-    def _pack_result(self, desc, times, count, iterations):
+    def _pack_result(self, desc, times, avg_count, iterations):
         if not times:
             return {
                 "description": desc,
@@ -612,7 +738,7 @@ class BenchmarkRunner:
                 "max_time": None,
                 "avg_time": None,
                 "std_time": None,
-                "results_count": count
+                "avg_results_count": avg_count
             }
         return {
             "description": desc,
@@ -622,16 +748,13 @@ class BenchmarkRunner:
             "max_time": max(times),
             "avg_time": statistics.mean(times),
             "std_time": statistics.stdev(times) if len(times) > 1 else 0.0,
-            "results_count": count
+            "avg_results_count": avg_count
         }
 
     def calculate_efficiency(self):
         """Расчет коэффициентов эффективности для всех запросов"""
-        # Выводим отладочную информацию
-        log.info(f"Результаты PostgreSQL: {list(self.results['postgres'].keys())}")
-        log.info(f"Результаты Neo4j: {list(self.results['neo4j'].keys())}")
+        log.info("📊 Расчет коэффициентов эффективности...")
         
-        # Находим общие запросы
         common_queries = set(self.results["postgres"].keys()) & set(self.results["neo4j"].keys())
         
         if not common_queries:
@@ -649,14 +772,11 @@ class BenchmarkRunner:
         if self.results["efficiency"]:
             self.efficiency_calculator.print_efficiency_report(self.results["efficiency"], "ВСЕ ЗАПРОСЫ")
         else:
-            print("\n⚠️  Не удалось рассчитать коэффициенты эффективности (нет общих запросов)")
+            print("\n⚠️  Не удалось рассчитать коэффициенты эффективности")
 
     def save_results(self, output_path):
         """Сохранение результатов в JSON файл"""
-        # Преобразуем в Path если это строка
         output_path = Path(output_path)
-        
-        # Создаем директорию если ее нет
         output_path.parent.mkdir(parents=True, exist_ok=True)
         
         # Добавляем информацию о размере выборки в метаданные из собранных метрик
@@ -664,8 +784,7 @@ class BenchmarkRunner:
         
         # Добавляем конфигурацию в метаданные
         self.results["metadata"]["config"] = {
-            "query_runs": self.query_runs_config,
-            "dataset_size_config": self.dataset_size_config
+            "query_runs": self.query_runs_config
         }
         
         # Сохраняем JSON
@@ -707,6 +826,22 @@ class BenchmarkRunner:
         print("📊 СВОДНЫЙ ОТЧЕТ ПО РЕЗУЛЬТАТАМ ТЕСТИРОВАНИЯ")
         print("="*80)
         
+        # Методология тестирования
+        methodology = self.results["metadata"]["testing_methodology"]
+        print(f"\n🔬 МЕТОДОЛОГИЯ ТЕСТИРОВАНИЯ:")
+        print(f"   • Выбор пользователей: {methodology['user_selection']}")
+        print(f"   • Избегание кеширования: {methodology['cache_avoidance']}")
+        print(f"   • Итераций прогрева: {methodology['warmup_iterations']}")
+        print(f"   • Генерация пар: {methodology['user_pair_generation']}")
+        
+        # Информация о пользовательских парах
+        if "user_pairs" in self.results["metadata"]:
+            stats = self.results["metadata"]["user_pairs"].get("_statistics", {})
+            print(f"   • Всего пар: {stats.get('total_generated', 0)}")
+            print(f"   • Уникальных пар: {stats.get('unique_pairs', 0)}")
+            print(f"   • Время генерации: {stats.get('generation_time', 0):.2f} сек")
+            print(f"   • Источник генерации: {stats.get('source', 'unknown')}")
+        
         # Информация о наборе данных
         dataset_size = self.results["metadata"].get("dataset_size", {})
         print(f"\n📈 РАЗМЕР НАБОРА ДАННЫХ (фактический):")
@@ -714,13 +849,12 @@ class BenchmarkRunner:
         print(f"   • Связей: {dataset_size.get('friendships_count', 0):,}")
         print(f"   • Среднее количество друзей: {dataset_size.get('avg_friends_per_user', 0):.1f}")
         
-        # Информация о количестве итераций
+        # Конфигурация тестирования
         print(f"\n⚙️  КОНФИГУРАЦИЯ ТЕСТИРОВАНИЯ:")
-        print(f"   • Конфигурация запросов (query_runs):")
         for query, iterations in self.query_runs_config.items():
-            print(f"      - {query}: {iterations} итераций")
+            print(f"   • {query}: {iterations} итераций")
         
-        # Сводка по всем запросам
+        # Сводка по всем запросов
         if self.results["efficiency"] and "_summary" in self.results["efficiency"]:
             summary = self.results["efficiency"]["_summary"]
             print(f"\n🎯 ОБЩАЯ СВОДКА:")
@@ -754,26 +888,6 @@ class BenchmarkRunner:
             neo_wins = sum(1 for r in analytical_results.values() if r["efficiency_coefficient"] > 1)
             print(f"   • Neo4j быстрее в: {neo_wins}/{len(analytical_results)} запросов")
         
-        # Вывод самых быстрых/медленных запросов
-        if self.results["efficiency"]:
-            print(f"\n⚡ САМЫЕ БЫСТРЫЕ ЗАПРОСЫ NEO4J:")
-            fast_queries = sorted(
-                [(k, v) for k, v in self.results["efficiency"].items() if not k.startswith("_")],
-                key=lambda x: x[1].get("efficiency_coefficient", 0),
-                reverse=True
-            )[:5]
-            
-            for i, (query, data) in enumerate(fast_queries, 1):
-                coeff = data.get("efficiency_coefficient", 0)
-                if coeff > 1:
-                    print(f"   {i}. {query}: Neo4j быстрее в {coeff:.1f} раз")
-                elif coeff > 0:
-                    print(f"   {i}. {query}: PostgreSQL быстрее в {1/max(coeff, 0.01):.1f} раз")
-                else:
-                    print(f"   {i}. {query}: N/A")
-        else:
-            print(f"\n⚠️  Нет результатов для анализа")
-        
         print("="*80)
 
 
@@ -790,47 +904,50 @@ def main():
     log.info("Датасет: %s", args.dataset)
     log.info("Конфигурация докера: %s", args.setup_config)
     log.info("Конфигурационный файл: %s", args.config)
+    log.info("Методология: генерация пар через Neo4j (оптимизировано для больших данных)")
 
-    # Загружаем конфигурацию тестов (содержит только query_runs)
+    # Устанавливаем seed если указан
+    if args.seed:
+        random.seed(args.seed)
+        log.info(f"Используется seed: {args.seed}")
+
+    # Загружаем конфигурацию тестов
     config = {}
     if args.config and Path(args.config).exists():
         with open(args.config, 'r', encoding='utf-8') as f:
             config = json.load(f)
-        log.info("📋 Загружена конфигурация запросов (query_runs)")
-        log.info(f"Конфигурация запросов: {json.dumps(config, indent=2)}")
+        log.info("📋 Загружена конфигурация запросов")
     else:
         log.error("❌ Конфигурационный файл не найден: %s", args.config)
         return 1
 
-    # Теперь config = query_runs
     runner = BenchmarkRunner(
         dataset=args.dataset,
-        config=config,  # Передаем только query_runs
+        config=config,
         docker_config=args.setup_config
     )
 
-    # Собираем метрики баз данных (здесь узнаем реальный размер данных)
+    # Собираем метрики баз данных
     runner.collect_database_metrics()
 
-    # Выбираем пользователей для тестирования (только для графовых запросов)
-    conn = runner.connect_postgres()
-    if conn:
-        userA, userB = runner._pick_two_users_from_pg(conn, seed=args.seed)
-        conn.close()
-    else:
-        userA, userB = 1, 2
-
-    log.info(f"Пользователи для графовых запросов: A={userA}, B={userB}")
+    # Генерируем пары пользователей ОДИН РАЗ через Neo4j
+    log.info("\n🎲 Генерация пользовательских пар через Neo4j...")
+    if not runner.generate_user_pairs(seed=args.seed):
+        log.error("❌ Не удалось сгенерировать пары пользователей через Neo4j")
+        # Пробуем через PostgreSQL как fallback
+        log.info("Пробуем через PostgreSQL...")
+        # Здесь можно добавить fallback на PostgreSQL если нужно
+        return 1
 
     # Запускаем все запросы PostgreSQL
     log.info("\n🚀 Запуск всех запросов PostgreSQL...")
-    if not runner.run_postgres_benchmarks(userA, userB):
+    if not runner.run_postgres_benchmarks():
         log.error("❌ Не удалось запустить запросы PostgreSQL")
         return 1
     
     # Запускаем все запросы Neo4j
     log.info("\n🚀 Запуск всех запросов Neo4j...")
-    if not runner.run_neo4j_benchmarks(userA, userB):
+    if not runner.run_neo4j_benchmarks():
         log.error("❌ Не удалось запустить запросы Neo4j")
         return 1
     
@@ -844,22 +961,20 @@ def main():
     if args.output:
         output_path = args.output
     else:
-        # Если путь не указан, создаем автоматический
         results_dir = Path("results")
         results_dir.mkdir(exist_ok=True)
         
-        # Используем информацию из метрик в имени файла
-        dataset_size = runner.dataset_size_config
-        users_count = dataset_size.get("users", 0)
-        avg_friends = dataset_size.get("avg_friends", 0)
+        dataset_size = runner.results["metadata"].get("dataset_size", {})
+        users_count = dataset_size.get("users_count", 0)
         
         timestamp = int(time.time())
-        output_path = results_dir / f"benchmark_{args.setup_config}_{users_count}u_{avg_friends}af_{timestamp}.json"
+        output_path = results_dir / f"benchmark_neo4j_pairs_{args.setup_config}_{users_count}u_{timestamp}.json"
     
     # Сохраняем результаты
     saved_path = runner.save_results(output_path)
     
     log.info("🏁 Готово! Результаты сохранены в: %s", saved_path)
+    log.info("📊 Методология: тестирование с парами пользователей, сгенерированными через Neo4j")
     return 0
 
 

@@ -6,6 +6,8 @@ from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 from neo4j import GraphDatabase
 import logging
 import time
+import threading
+import queue
 
 # Настройка логирования
 logging.basicConfig(
@@ -46,23 +48,28 @@ def info(msg):
 
 
 # =========================================================
-#                    PostgreSQL LOADER
+#                    PostgreSQL LOADER (для параллельного выполнения)
 # =========================================================
 
-def load_postgres(csv_dir):
-    """Загрузка данных в PostgreSQL через COPY"""
+def load_postgres_full_parallel(csv_dir, result_queue):
+    """Полная загрузка данных в PostgreSQL через COPY (параллельная версия)"""
     users_path = os.path.join(csv_dir, "users.csv")
     friends_path = os.path.join(csv_dir, "friendships.csv")
 
-    info("🐘 Загрузка данных в PostgreSQL...")
+    info("🐘 [PostgreSQL] Начало полной загрузки...")
 
     try:
         conn = psycopg2.connect(**POSTGRES)
         conn.autocommit = True
         cur = conn.cursor()
 
-        # 1. Загрузка пользователей
-        info("  • COPY users.csv...")
+        # 1. Очистка таблиц
+        # info("  • Очистка таблиц...")
+        # cur.execute("TRUNCATE TABLE friendships CASCADE")
+        # cur.execute("TRUNCATE TABLE users CASCADE")
+        
+        # 2. Загрузка пользователей
+        info("  • [PostgreSQL] COPY users.csv...")
         start_time = time.time()
         
         with open(users_path, "r", encoding="utf-8") as f:
@@ -73,10 +80,10 @@ def load_postgres(csv_dir):
         
         users_count = cur.rowcount
         elapsed = time.time() - start_time
-        info(f"    ✓ Пользователей загружено: {users_count:,} ({elapsed:.2f} сек)")
+        info(f"    ✓ [PostgreSQL] Пользователей загружено: {users_count:,} ({elapsed:.2f} сек)")
 
-        # 2. Загрузка дружбы
-        info("  • COPY friendships.csv...")
+        # 3. Загрузка дружбы
+        info("  • [PostgreSQL] COPY friendships.csv...")
         start_time = time.time()
         
         with open(friends_path, "r", encoding="utf-8") as f:
@@ -87,26 +94,130 @@ def load_postgres(csv_dir):
         
         friends_count = cur.rowcount
         elapsed = time.time() - start_time
-        info(f"    ✓ Связей загружено: {friends_count:,} ({elapsed:.2f} сек)")
+        info(f"    ✓ [PostgreSQL] Связей загружено: {friends_count:,} ({elapsed:.2f} сек)")
 
         cur.close()
         conn.close()
         
-        info(f"✅ PostgreSQL: {users_count:,} пользователей, {friends_count:,} связей")
+        info(f"✅ [PostgreSQL] Завершено: {users_count:,} пользователей, {friends_count:,} связей")
+        result_queue.put(("postgres", True, users_count, friends_count))
         return True
 
     except Exception as e:
-        info(f"❌ Ошибка COPY в PostgreSQL: {e}")
+        info(f"❌ [PostgreSQL] Ошибка COPY: {e}")
         traceback.print_exc()
+        result_queue.put(("postgres", False, 0, 0))
+        return False
+
+def load_postgres_incremental_parallel(csv_dir, result_queue):
+    """Инкрементальная загрузка данных в PostgreSQL (параллельная версия)"""
+    users_path = os.path.join(csv_dir, "new_users.csv")
+    friends_path = os.path.join(csv_dir, "new_friendships.csv")
+
+    info("🔄 [PostgreSQL] Начало инкрементальной загрузки...")
+
+    try:
+        conn = psycopg2.connect(**POSTGRES)
+        conn.autocommit = False
+        cur = conn.cursor()
+
+        # 1. Загрузка пользователей с обработкой конфликтов
+        info("  • [PostgreSQL] Загрузка новых пользователей...")
+        start_time = time.time()
+        
+        cur.execute("""
+            CREATE TEMP TABLE temp_users (
+                user_id INTEGER PRIMARY KEY,
+                name TEXT,
+                age INTEGER,
+                city TEXT,
+                registration_date DATE
+            ) ON COMMIT DROP
+        """)
+        
+        with open(users_path, "r", encoding="utf-8") as f:
+            cur.copy_expert("""
+                COPY temp_users (user_id, name, age, city, registration_date)
+                FROM STDIN WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',')
+            """, f)
+        
+        cur.execute("""
+            INSERT INTO users (user_id, name, age, city, registration_date)
+            SELECT tu.user_id, tu.name, tu.age, tu.city, tu.registration_date
+            FROM temp_users tu
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users u WHERE u.user_id = tu.user_id
+            )
+        """)
+        
+        users_added = cur.rowcount
+        elapsed = time.time() - start_time
+        
+        cur.execute("SELECT COUNT(*) FROM users")
+        total_users = cur.fetchone()[0]
+        
+        info(f"    ✓ [PostgreSQL] Добавлено пользователей: {users_added:,}, всего: {total_users:,} ({elapsed:.2f} сек)")
+
+        # 2. Загрузка дружбы с обработкой конфликтов
+        info("  • [PostgreSQL] Загрузка новых связей...")
+        start_time = time.time()
+        
+        cur.execute("""
+            CREATE TEMP TABLE temp_friendships (
+                user_id INTEGER,
+                friend_id INTEGER,
+                since DATE
+            ) ON COMMIT DROP
+        """)
+        
+        with open(friends_path, "r", encoding="utf-8") as f:
+            cur.copy_expert("""
+                COPY temp_friendships (user_id, friend_id, since)
+                FROM STDIN WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',')
+            """, f)
+        
+        cur.execute("""
+            INSERT INTO friendships (user_id, friend_id, since)
+            SELECT tf.user_id, tf.friend_id, tf.since
+            FROM temp_friendships tf
+            WHERE NOT EXISTS (
+                SELECT 1 FROM friendships f 
+                WHERE f.user_id = tf.user_id AND f.friend_id = tf.friend_id
+            )
+        """)
+        
+        friends_added = cur.rowcount
+        elapsed = time.time() - start_time
+        
+        cur.execute("SELECT COUNT(*) FROM friendships")
+        total_friends = cur.fetchone()[0]
+        
+        info(f"    ✓ [PostgreSQL] Добавлено связей: {friends_added:,}, всего: {total_friends:,} ({elapsed:.2f} сек)")
+
+        conn.commit()
+        cur.close()
+        conn.close()
+        
+        info(f"✅ [PostgreSQL] Инкрементальная загрузка завершена")
+        result_queue.put(("postgres", True, users_added, friends_added))
+        return True
+
+    except Exception as e:
+        info(f"❌ [PostgreSQL] Ошибка инкрементальной загрузки: {e}")
+        traceback.print_exc()
+        if 'conn' in locals():
+            conn.rollback()
+            conn.close()
+        result_queue.put(("postgres", False, 0, 0))
         return False
 
 
 # =========================================================
-#                    Neo4j LOADER
+#                    Neo4j LOADER (для параллельного выполнения)
 # =========================================================
 
-def load_neo4j(csv_dir, batch_size=10000):
-    """Загрузка с правильным использованием APOC"""
+def load_neo4j_full_parallel(csv_dir, result_queue, batch_size=10000):
+    """Полная загрузка с созданием НАПРАВЛЕННЫХ связей (параллельная версия)"""
     
     users_csv = f"file:///{csv_dir}/users.csv"
     friends_csv = f"file:///{csv_dir}/friendships.csv"
@@ -116,8 +227,7 @@ def load_neo4j(csv_dir, batch_size=10000):
         
         with driver.session() as session:
             # 1. Загрузка пользователей
-            info("  • Загрузка...")
-
+            info("  • [Neo4j] Загрузка пользователей...")
             start_time = time.time()
             
             q_users = f"""
@@ -132,21 +242,96 @@ def load_neo4j(csv_dir, batch_size=10000):
                             registration_date: CASE WHEN row.registration_date = '' THEN NULL ELSE date(row.registration_date) END
                         }})
                     ",
+                    {{batchSize:{batch_size}, parallel:true, concurrency:4}}
+                );
+            """
+
+            result = session.run(q_users)
+            summary = result.consume()
+            
+            users_count = session.run("MATCH (u:User) RETURN count(u) AS c").single()["c"]
+            elapsed = time.time() - start_time
+            info(f"    ✓ [Neo4j] Пользователей загружено: {users_count:,} ({elapsed:.2f} сек)")
+            
+            # 2. Создаем индекс для ускорения поиска пользователей при создании связей
+            info("  • [Neo4j] Создание индекса для user_id...")
+            session.run("CREATE INDEX user_id_index FOR (u:User) ON (u.user_id)")
+            session.run("CALL db.awaitIndex('user_id_index')")
+            
+            # 3. Загрузка НАПРАВЛЕННЫХ связей
+            info("  • [Neo4j] Загрузка направленных связей...")
+            start_time = time.time()
+
+            q_rels = f"""
+                CALL apoc.periodic.iterate(
+                    "LOAD CSV WITH HEADERS FROM '{friends_csv}' AS row 
+                     RETURN toInteger(row.user_id) as uid, 
+                            toInteger(row.friend_id) as fid,
+                            CASE WHEN row.since = '' THEN NULL ELSE date(row.since) END as since_date",
+                    "MATCH (u:User {{user_id: uid}})
+                     MATCH (v:User {{user_id: fid}})
+                     CREATE (u)-[:FRIENDS_WITH {{since: since_date}}]->(v)",
+                    {{batchSize:{batch_size}, parallel:true}}
+                )
+            """
+
+            session.run(q_rels)
+
+            rels_count = session.run("MATCH ()-[r:FRIENDS_WITH]->() RETURN count(r) AS c").single()["c"]
+            
+            elapsed = time.time() - start_time
+            info(f"    ✓ [Neo4j] Связей загружено: {rels_count:,} ({elapsed:.2f} сек)")
+        
+        driver.close()
+        info("✅ [Neo4j] Полная загрузка завершена успешно")
+        result_queue.put(("neo4j", True, users_count, rels_count))
+        return True
+
+    except Exception as e:
+        traceback.print_exc()
+        info(f"❌ [Neo4j] Ошибка загрузки: {e}")
+        result_queue.put(("neo4j", False, 0, 0))
+        return False
+
+def load_neo4j_incremental_parallel(csv_dir, result_queue, batch_size=10000):
+    """Инкрементальная загрузка в Neo4j - НАПРАВЛЕННЫЕ связи (параллельная версия)"""
+    
+    users_csv = f"file:///{csv_dir}/new_users.csv"
+    friends_csv = f"file:///{csv_dir}/new_friendships.csv"
+    
+    try:
+        driver = GraphDatabase.driver(NEO4J["uri"], auth=NEO4J["auth"])
+        
+        with driver.session() as session:
+            # 1. Загрузка пользователей
+            info("  • [Neo4j] Загрузка новых пользователей...")
+            start_time = time.time()
+            
+            q_users = f"""
+                CALL apoc.periodic.iterate(
+                    "LOAD CSV WITH HEADERS FROM '{users_csv}' AS row RETURN row",
+                    "
+                        MERGE (u:User {{user_id: toInteger(row.user_id)}})
+                        ON CREATE SET
+                            u.name = row.name,
+                            u.age = CASE WHEN row.age = '' THEN NULL ELSE toInteger(row.age) END,
+                            u.city = row.city,
+                            u.registration_date = CASE WHEN row.registration_date = '' THEN NULL ELSE date(row.registration_date) END
+                    ",
                     {{batchSize:{batch_size}, parallel:true}}
                 );
             """
 
             session.run(q_users)
             
-            # Проверка результата
-            users_count = session.run("MATCH (u:User) RETURN count(u) AS c").single()["c"]
-            if users_count == 0:
-                fail("Neo4j: после загрузки количество User = 0")
-
-            elapsed = time.time() - start_time
-            info(f"    ✓ Пользователей загружено: {users_count:,} ({elapsed:.2f} сек)")
+            result = session.run("MATCH (u:User) RETURN count(u) AS total")
+            total_users = result.single()["total"]
             
-            # 2. Загрузка связей
+            elapsed = time.time() - start_time
+            info(f"    ✓ [Neo4j] Всего пользователей: {total_users:,} ({elapsed:.2f} сек)")
+            
+            # 2. Загрузка НАПРАВЛЕННЫХ связей
+            info("  • [Neo4j] Загрузка новых связей...")
             start_time = time.time()
 
             q_rels = f"""
@@ -156,8 +341,7 @@ def load_neo4j(csv_dir, batch_size=10000):
                         MATCH (u:User {{user_id: toInteger(row.user_id)}})
                         MATCH (v:User {{user_id: toInteger(row.friend_id)}})
                         CREATE (u)-[:FRIENDS_WITH {{
-                            since: CASE WHEN row.since = '' THEN NULL ELSE date(row.since) END,
-                            strength: row.strength
+                            since: CASE WHEN row.since = '' THEN null ELSE date(row.since) END
                         }}]->(v)
                     ",
                     {{batchSize:{batch_size}, parallel:true}}
@@ -166,105 +350,151 @@ def load_neo4j(csv_dir, batch_size=10000):
 
             session.run(q_rels)
 
-            # Проверка результата
             rels_count = session.run("MATCH ()-[r:FRIENDS_WITH]->() RETURN count(r) AS c").single()["c"]
-            if rels_count == 0:
-                fail("Neo4j: после загрузки количество relationships = 0")
-
+            
             elapsed = time.time() - start_time
-            info(f"    ✓ Связей загружено: {rels_count:,} ({elapsed:.2f} сек)")
+            info(f"    ✓ [Neo4j] Всего связей: {rels_count:,} ({elapsed:.2f} сек)")
         
         driver.close()
+        info("✅ [Neo4j] Инкрементальная загрузка завершена успешно")
+        result_queue.put(("neo4j", True, total_users, rels_count))
         return True
 
     except Exception as e:
         traceback.print_exc()
-        fail(f"Ошибка загрузки Neo4j: {e}")
+        info(f"❌ [Neo4j] Ошибка инкрементальной загрузки: {e}")
+        result_queue.put(("neo4j", False, 0, 0))
+        return False
 
-    finally:
-        driver.close()
 
-    info("✅ Neo4j: загрузка завершена успешно")
-    return True
+# =========================================================
+#              МОДИФИЦИРОВАННЫЕ ФУНКЦИИ ДЛЯ ПАРАЛЛЕЛЬНОЙ ЗАГРУЗКИ
+# =========================================================
+
+def run_postgres_loader(csv_dir, incremental, result_queue):
+    """Запуск загрузчика PostgreSQL в отдельном потоке"""
+    if incremental:
+        load_postgres_incremental_parallel(csv_dir, result_queue)
+    else:
+        load_postgres_full_parallel(csv_dir, result_queue)
+
+def run_neo4j_loader(csv_dir, incremental, result_queue):
+    """Запуск загрузчика Neo4j в отдельном потоке"""
+    if incremental:
+        load_neo4j_incremental_parallel(csv_dir, result_queue)
+    else:
+        load_neo4j_full_parallel(csv_dir, result_queue)
 
 
 # =========================================================
 #                        MAIN
 # =========================================================
 
-def load_dataset(size):
-    """Основная функция загрузки датасета"""
-    csv_dir = f"generated/{size}"
+def load_dataset_parallel(incremental=False):
+    """Основная функция загрузки датасета с параллельным выполнением"""
+    csv_dir = f"generated"
     if not os.path.isdir(csv_dir):
         fail(f"Папка датасета не найдена: {csv_dir}")
     
-    info(f"\n{'='*60}")
-    info(f"🚀 ЗАГРУЗКА ДАТАСЕТА: {size.upper()}")
-    info(f"{'='*60}")
+    if incremental:
+        info(f"🔄 ПАРАЛЛЕЛЬНАЯ ИНКРЕМЕНТАЛЬНАЯ ЗАГРУЗКА ДАТАСЕТА")
+    else:
+        info(f"🚀 ПАРАЛЛЕЛЬНАЯ ПОЛНАЯ ЗАГРУЗКА ДАТАСЕТА")
     
     total_start = time.time()
     
-    # Загрузка в PostgreSQL
-    logger.info("\n1️⃣ PostgreSQL")
-    logger.info("-" * 40)
-    pg_success = load_postgres(csv_dir)
+    # Очередь для сбора результатов из потоков
+    result_queue = queue.Queue()
     
-    # Загрузка в Neo4j
-    logger.info("\n2️⃣ Neo4j")
-    logger.info("-" * 40)
-    neo4j_success = load_neo4j(csv_dir)
+    # Создаем и запускаем потоки
+    info("\n🎬 Запуск параллельной загрузки в PostgreSQL и Neo4j...")
+    
+    postgres_thread = threading.Thread(
+        target=run_postgres_loader,
+        args=(csv_dir, incremental, result_queue),
+        name="PostgreSQL-Loader"
+    )
+    
+    neo4j_thread = threading.Thread(
+        target=run_neo4j_loader,
+        args=(csv_dir, incremental, result_queue),
+        name="Neo4j-Loader"
+    )
+    
+    # Запускаем потоки
+    postgres_thread.start()
+    neo4j_thread.start()
+    
+    # Ждем завершения обоих потоков
+    postgres_thread.join()
+    neo4j_thread.join()
+    
+    # Собираем результаты
+    results = {}
+    while not result_queue.empty():
+        db_name, success, count1, count2 = result_queue.get()
+        results[db_name] = {
+            "success": success,
+            "count1": count1,
+            "count2": count2
+        }
     
     total_elapsed = time.time() - total_start
     
     # Итоговый отчет
-    logger.info(f"\n{'='*60}")
-    logger.info("📊 ИТОГИ ЗАГРУЗКИ:")
-    logger.info(f"{'='*60}")
+    logger.info("\n" + "="*50)
+    logger.info("📊 ИТОГИ ПАРАЛЛЕЛЬНОЙ ЗАГРУЗКИ:")
+    logger.info("="*50)
+    
+    pg_success = results.get("postgres", {}).get("success", False)
+    neo4j_success = results.get("neo4j", {}).get("success", False)
     
     status_pg = "✅ УСПЕХ" if pg_success else "❌ ОШИБКА"
     status_neo4j = "✅ УСПЕХ" if neo4j_success else "❌ ОШИБКА"
     
     logger.info(f"   PostgreSQL: {status_pg}")
-    logger.info(f"   Neo4j: {status_neo4j}")
+    logger.info(f"   Neo4j:      {status_neo4j}")
     
-    logger.info(f"\n⏱️  Общее время: {total_elapsed:.2f} секунд")
+    # Выводим статистику по загруженным данным
+    if pg_success:
+        pg_users = results["postgres"]["count1"]
+        pg_friends = results["postgres"]["count2"]
+        logger.info(f"   PostgreSQL данных: {pg_users:,} пользователей, {pg_friends:,} связей")
+    
+    if neo4j_success:
+        neo4j_users = results["neo4j"]["count1"]
+        neo4j_friends = results["neo4j"]["count2"]
+        logger.info(f"   Neo4j данных:      {neo4j_users:,} пользователей, {neo4j_friends:,} связей")
+    
+    logger.info(f"\n⏱️  Общее время параллельной загрузки: {total_elapsed:.2f} секунд")
+    logger.info("="*50)
     
     if pg_success and neo4j_success:
-        logger.info("\n🎉 ВСЕ ДАННЫЕ УСПЕШНО ЗАГРУЖЕНЫ!")
-        logger.info("\n💡 Дальнейшие шаги:")
-        logger.info("   1. Выполните финализацию схем:")
-        logger.info("      python init_schemas.py finalize")
-        logger.info("   2. Запустите тестирование:")
-        logger.info("      python benchmark.py")
+        if incremental:
+            logger.info("\n🔄 ПАРАЛЛЕЛЬНАЯ ИНКРЕМЕНТАЛЬНАЯ ЗАГРУЗКА УСПЕШНО ЗАВЕРШЕНА!")
+        else:
+            logger.info("\n🎉 ПАРАЛЛЕЛЬНАЯ ПОЛНАЯ ЗАГРУЗКА УСПЕШНО ЗАВЕРШЕНА!")
         return True
     else:
-        logger.error("\n⚠️  ЗАГРУЗКА ЗАВЕРШЕНА С ОШИБКАМИ")
+        logger.error("\n⚠️  ПАРАЛЛЕЛЬНАЯ ЗАГРУЗКА ЗАВЕРШЕНА С ОШИБКАМИ")
         logger.error("   Проверьте логи выше для деталей")
         return False
 
 
+def load_dataset(incremental=False):
+    """Алиас для обратной совместимости - использует параллельную версию"""
+    return load_dataset_parallel(incremental)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        logger.error("Использование: python load_data.py <размер_датасета>")
-        logger.error("Пример: python load_data.py tiny")
-        logger.error("Доступные размеры: tiny, small, medium, large, xlarge, super-tiny")
-        sys.exit(1)
+    import argparse
     
-    size = sys.argv[1]
-    valid_sizes = [
-        "super-tiny",
-        "tiny", 
-        "very-small",
-        "small",
-        "medium",
-        "large",
-        "x-large",
-        "xx-large"
-    ]
+    parser = argparse.ArgumentParser(description="Параллельная загрузка данных в базы")
+    parser.add_argument("--incremental", action="store_true", 
+                       help="Инкрементальная загрузка (только новых данных)")
     
-    if size not in valid_sizes:
-        logger.error(f"❌ Неверный размер датасета. Доступные: {', '.join(valid_sizes)}")
-        sys.exit(1)
+    args = parser.parse_args()
     
-    success = load_dataset(size)
+    success = load_dataset_parallel(incremental=args.incremental)
+    
     sys.exit(0 if success else 1)

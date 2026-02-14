@@ -102,9 +102,25 @@ class PostgresInitializer:
                         ("idx_users_age", "CREATE INDEX idx_users_age ON users(age);"),
                         ("idx_users_registration_date", "CREATE INDEX idx_users_registration_date ON users(registration_date);"),
                         ("idx_friendships_since_btree", "CREATE INDEX idx_friendships_since_btree ON friendships(since);"),
+
+                        # friends_of_friends
+                        ("idx_friendships_user_friend_include", """CREATE INDEX idx_friendships_user_friend_include 
+                        ON friendships(user_id) INCLUDE (friend_id)"""),
+                        ("idx_friendships_friend_user_include", """CREATE INDEX idx_friendships_friend_user_include 
+                        ON friendships(friend_id) INCLUDE (user_id)"""),
+                        ("idx_friendships_compound_1", """CREATE INDEX idx_friendships_compound_1 
+                        ON friendships(user_id, friend_id) 
+                        WHERE user_id IS NOT NULL AND friend_id IS NOT NULL;"""),
+                        ("idx_friendships_compound_2", """CREATE INDEX idx_friendships_compound_2 
+                        ON friendships(friend_id, user_id) 
+                        WHERE user_id IS NOT NULL AND friend_id IS NOT NULL;"""),
                         
+                        # shortest_path
+                        ("idx_friendships_user_id", "CREATE INDEX idx_friendships_user_id ON friendships(user_id);"),
+                        ("idx_friendships_friend_id", "CREATE INDEX idx_friendships_friend_id ON friendships(friend_id);"),
+                        ("idx_friendships_both", "CREATE INDEX idx_friendships_both ON friendships(user_id, friend_id);"),
+
                         # Составные индексы
-                        ("idx_friendships_covering", "CREATE INDEX idx_friendships_covering ON friendships(user_id, friend_id) INCLUDE (since);"),
                         ("idx_users_city_user_id", "CREATE INDEX idx_users_city_user_id ON users(city, user_id);"),
 
                         # Частичные индексы
@@ -144,8 +160,6 @@ class Neo4jInitializer:
         try:
             with self.driver.session() as session:
                 queries = [
-                    """CREATE CONSTRAINT user_id_unique IF NOT EXISTS 
-                       FOR (u:User) REQUIRE u.user_id IS UNIQUE;""",
                     """CREATE INDEX user_city_index IF NOT EXISTS 
                        FOR (u:User) ON (u.city);""",
                     """CREATE INDEX user_age_index IF NOT EXISTS 
@@ -169,6 +183,8 @@ class Neo4jInitializer:
                         FOR ()-[r:FRIENDS_WITH]-() ON (r.since);
                     """),
 
+                    ("user_id_index", "CREATE INDEX user_id_index IF NOT EXISTS FOR (u:User) ON (u.user_id);"),
+
                     # Аналитика по датам
                     ("user_registration_date_index", """
                         CREATE INDEX user_registration_date_index IF NOT EXISTS
@@ -176,6 +192,11 @@ class Neo4jInitializer:
                     """),
                     
                     # Составной индекс для частых фильтров
+
+                    ("user_city_composite", """CREATE INDEX user_city_composite IF NOT EXISTS 
+                        FOR (u:User) ON (u.city, u.user_id);
+                    """),
+
                     ("user_city_age_index", """
                         CREATE INDEX user_city_age_index IF NOT EXISTS 
                         FOR (u:User) ON (u.city, u.age);
