@@ -4,6 +4,12 @@
 Использует APOC, если он доступен.
 """
 
+import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import logging
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
@@ -14,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 POSTGRES_CONFIG = {
     "host": "localhost",
-    "port": 5432,
+    "port": 5434,
     "database": "benchmark",
     "user": "postgres",
     "password": "password"

@@ -32,7 +32,8 @@ def aggregate_files(files):
 
     for f in files:
         try:
-            d = json.load(open(f, "r", encoding="utf-8"))
+            with open(f, "r", encoding="utf-8") as fp:
+                d = json.load(fp)
         except Exception:
             continue
 
@@ -53,6 +54,8 @@ def aggregate_files(files):
                 # extend times if present
                 target["times"].extend([t for t in times if t is not None])
                 rc = qv.get("results_count")
+                if rc is None:
+                    rc = qv.get("avg_results_count")
                 if rc is None:
                     rc = 0
                 target["results_counts"].append(int(rc))

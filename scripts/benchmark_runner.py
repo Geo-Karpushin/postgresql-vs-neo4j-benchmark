@@ -1,3 +1,9 @@
+import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import time
 import statistics
 import json
@@ -15,13 +21,23 @@ from typing import Dict, List, Tuple, Optional, Any
 # Импортируем базовые запросы и добавляем аналитические
 from benchmark_queries import (
     POSTGRES_QUERIES, NEO4J_QUERIES,
-    POSTGRES_ANALYTICAL_QUERIES, NEO4J_ANALYTICAL_QUERIES
+    POSTGRES_ANALYTICAL_QUERIES, NEO4J_ANALYTICAL_QUERIES,
+    POSTGRES_DEEP_QUERIES, NEO4J_DEEP_QUERIES,
+    POSTGRES_NEO4J_ADVANTAGE_QUERIES, NEO4J_NEO4J_ADVANTAGE_QUERIES,
+    DEEP_QUERY_PARAM_COUNTS, NEO4J_ADVANTAGE_PARAM_COUNTS,
+    ARTICLE_QUERIES,
 )
 
 BATCH_SIZE = 1000
 ITER_PROGRESS_PRINT_EVERY = 1
 MAX_BFS_NEIGHBORS_FETCH = 10000
 WARMUP_ITERATIONS = 2
+
+# Таймауты для запросов (секунды)
+PG_TIMEOUT_TRANSACTIONAL  = 30    # Транзакционные запросы
+PG_TIMEOUT_ANALYTICAL     = 120   # Аналитические full-scan запросы
+PG_TIMEOUT_DEEP           = 60    # Deep graph (3-hop, треугольники, …)
+PG_TIMEOUT_NEO4J_ADV      = 180   # Neo4j-advantage: 5-hop BFS, mutual-reach 3-hop…
 
 logging.basicConfig(
     level=logging.INFO,
@@ -426,17 +442,33 @@ class UserPairManager:
 
 
 class BenchmarkRunner:
-    def __init__(self, dataset="unknown", config=None, docker_config="medium"):
+    def __init__(
+        self,
+        dataset="unknown",
+        config=None,
+        docker_config="medium",
+        count_only=False,
+        measure_compute=False,
+        seed=None,
+    ):
         self.dataset = dataset
         self.docker_config = docker_config
-        
+        # count_only=True: замеряем только время вычисления (оборачиваем в COUNT(*)),
+        # без передачи строк клиенту — позволяет отделить latency БД от сетевой задержки
+        self.count_only = count_only
+        self.measure_compute = measure_compute
+        self.seed = seed
+
         # Конфигурация тестов
         self.query_runs_config = config or {}
         if not self.query_runs_config:
             self.query_runs_config = self._get_default_query_config()
-        
+
         log.info(f"Конфигурация запуска запросов: {self.query_runs_config}")
-        
+        log.info(f"Режим count_only: {count_only}")
+        log.info(f"Дополнительный compute/profiling замер: {measure_compute}")
+        log.info(f"Seed запуска: {seed}")
+
         self.database_metrics = {}
         self.results = {
             "postgres": {},
@@ -446,12 +478,18 @@ class BenchmarkRunner:
                 "dataset": dataset,
                 "docker_config": docker_config,
                 "timestamp": time.time(),
+                "seed": seed,
+                "count_only": count_only,
+                "measure_compute": measure_compute,
                 "database_metrics": {},
                 "testing_methodology": {
                     "user_selection": "neo4j_generated_same_pairs_both_dbs",
                     "cache_avoidance": "different_pairs_per_iteration",
                     "warmup_iterations": WARMUP_ITERATIONS,
-                    "user_pair_generation": "neo4j_optimized"
+                    "user_pair_generation": "neo4j_optimized",
+                    "count_only_mode": count_only,
+                    "compute_profiling_mode": measure_compute,
+                    "reported_time_model": "avg_time=end_to_end_full_fetch; ttfr=time_to_first_row; tail_after_first=avg_time-ttfr"
                 }
             }
         }
@@ -462,24 +500,29 @@ class BenchmarkRunner:
     def _get_default_query_config(self):
         """Возвращает конфигурацию запросов по умолчанию"""
         default_config = {
-            "simple_friends": 5,
-            "friends_of_friends": 5,
-            "mutual_friends": 5,
-            "friend_recommendations": 5,
-            "shortest_path": 3
+            "friends_of_friends": 20,
+            "friend_recommendations": 20,
+            "cohort_analysis": 6,
+            "shortest_path_length": 3,
+            "bfs_5hop": 3,
+            "mutual_reachable_3hop": 3,
         }
-        
-        # Добавляем аналитические запросы, если они определены
-        if POSTGRES_ANALYTICAL_QUERIES:
-            for qn in POSTGRES_ANALYTICAL_QUERIES.keys():
-                default_config[qn] = 1
-        
-        return default_config
+        return {q: default_config[q] for q in ARTICLE_QUERIES if q in default_config}
+
+    def _get_pg_timeout(self, qn: str) -> int:
+        """Возвращает statement_timeout (мс) для PostgreSQL запроса по его имени."""
+        if qn in POSTGRES_ANALYTICAL_QUERIES:
+            return PG_TIMEOUT_ANALYTICAL * 1000
+        if qn in POSTGRES_NEO4J_ADVANTAGE_QUERIES:
+            return PG_TIMEOUT_NEO4J_ADV * 1000
+        if qn in POSTGRES_DEEP_QUERIES:
+            return PG_TIMEOUT_DEEP * 1000
+        return PG_TIMEOUT_TRANSACTIONAL * 1000
 
     def connect_postgres(self, connect_timeout=5):
         try:
             return psycopg2.connect(
-                host="localhost", port=5432, database="benchmark",
+                host="localhost", port=5434, database="benchmark",
                 user="postgres", password="password",
                 connect_timeout=connect_timeout
             )
@@ -489,6 +532,16 @@ class BenchmarkRunner:
 
     def connect_neo4j(self):
         try:
+            driver = GraphDatabase.driver(
+                "bolt://localhost:7687",
+                auth=("neo4j", "password"),
+                # Suppress INFO/PERFORMANCE notifications — they are verbose and
+                # clutter the benchmark log. Only WARNING/ERROR are relevant here.
+                notifications_min_severity="WARNING",
+            )
+            return driver
+        except TypeError:
+            # Older driver versions don't support notifications_min_severity
             driver = GraphDatabase.driver(
                 "bolt://localhost:7687",
                 auth=("neo4j", "password")
@@ -518,6 +571,51 @@ class BenchmarkRunner:
         self.results["metadata"]["database_metrics"] = self.database_metrics
         
         log.info("✅ Метрики баз данных собраны")
+
+    def validate_database_metrics(self) -> bool:
+        """Проверяет, что обе БД содержат один и тот же непустой датасет."""
+        pg = self.database_metrics.get("postgres", {})
+        neo = self.database_metrics.get("neo4j", {})
+
+        pg_users = pg.get("users_count", 0)
+        pg_friendships = pg.get("friendships_count", 0)
+        neo_users = neo.get("users_count", 0)
+        neo_friendships = neo.get("friendships_count", 0)
+
+        if not pg or not neo:
+            log.error("❌ Не удалось собрать метрики обеих БД: PG=%s Neo4j=%s", bool(pg), bool(neo))
+            return False
+
+        if pg_users <= 0 or pg_friendships <= 0:
+            log.error(
+                "❌ PostgreSQL пустой перед бенчмарком: users=%s, friendships=%s. "
+                "Результаты были бы недействительными.",
+                pg_users,
+                pg_friendships,
+            )
+            return False
+
+        if neo_users <= 0 or neo_friendships <= 0:
+            log.error(
+                "❌ Neo4j пустой перед бенчмарком: users=%s, friendships=%s. "
+                "Результаты были бы недействительными.",
+                neo_users,
+                neo_friendships,
+            )
+            return False
+
+        if pg_users != neo_users or pg_friendships != neo_friendships:
+            log.error(
+                "❌ Размеры датасетов в БД не совпадают: "
+                "PG users=%s friendships=%s; Neo4j users=%s friendships=%s",
+                pg_users,
+                pg_friendships,
+                neo_users,
+                neo_friendships,
+            )
+            return False
+
+        return True
 
     def generate_user_pairs(self, seed=None):
         """Генерирует пары пользователей для всех тестов через Neo4j"""
@@ -556,153 +654,303 @@ class BenchmarkRunner:
             log.error("❌ Не удалось сгенерировать пары пользователей")
             return False
 
+    def _wrap_pg_count_only(self, sql: str) -> str:
+        """Оборачивает SQL в COUNT(*) для режима count_only (только время вычисления)."""
+        return f"SELECT COUNT(*) AS _cnt FROM ({sql}) AS _benchmark_subq"
+
+    def _wrap_neo_count_only(self, query: str) -> str:
+        """Заменяет ПОСЛЕДНИЙ RETURN в Cypher на RETURN count(*) AS _cnt.
+
+        Жадный `(.*)` поглощает всё до последнего вхождения RETURN,
+        что корректно обрабатывает вложенные блоки CALL { RETURN … }.
+        """
+        import re
+        stripped = query.strip().rstrip(';').rstrip()
+        # Жадный захват до последнего RETURN
+        pattern = r'(?is)(.*)\bRETURN\b.+$'
+        replaced = re.sub(pattern, r'\1RETURN count(*) AS _cnt', stripped)
+        return replaced
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # POSTGRESQL BENCHMARKS
+    # ─────────────────────────────────────────────────────────────────────────
+
     def run_postgres_benchmarks(self):
-        """Запуск всех запросов PostgreSQL (базовых и аналитических)"""
+        """Запуск запросов PostgreSQL.
+
+        Особенности:
+        - Поддержка всех категорий запросов: транзакционные, аналитические,
+          deep-graph, neo4j-advantage
+        - statement_timeout per query (предотвращает зависание)
+        - count_only режим (оборачивает запросы в COUNT(*))
+        - Двойной хронометраж: TTFR (time-to-first-result) + full-time
+          TTFR = время до получения первой строки (fetchone)
+          full  = время до получения всех строк (исчерпание курсора)
+        - Graceful timeout-skip (не прерывает весь бенчмарк)
+        """
         conn = self.connect_postgres()
         if conn is None:
             log.error("PG недоступен")
             return False
 
-        all_postgres_queries = {**POSTGRES_QUERIES, **POSTGRES_ANALYTICAL_QUERIES}
-        
+        all_postgres_queries = {
+            **POSTGRES_QUERIES,
+            **POSTGRES_ANALYTICAL_QUERIES,
+            **POSTGRES_DEEP_QUERIES,
+            **POSTGRES_NEO4J_ADVANTAGE_QUERIES,
+        }
+
         for qn in self.query_runs_config:
             if qn not in all_postgres_queries:
                 continue
-                
-            qi = all_postgres_queries[qn]
-            iterations = self.query_runs_config.get(qn, 1)
-            desc = qi.get("description", "")
-            sql = qi["query"]
-            
-            tqdm_desc = f"PG {qn} ({iterations} runs)"
-            pbar = tqdm(total=iterations, desc=tqdm_desc, ncols=100)
 
-            times = []
-            results_counts = []
+            qi = all_postgres_queries[qn]
+            iterations  = self.query_runs_config.get(qn, 1)
+            desc        = qi.get("description", "")
+            sql         = qi["query"]
+
+            if self.count_only:
+                sql  = self._wrap_pg_count_only(sql)
+                desc = f"[count-only] {desc}"
+
+            timeout_ms = self._get_pg_timeout(qn)
+            pbar = tqdm(total=iterations, desc=f"PG {qn} ({iterations})", ncols=100)
+
+            full_times  = []   # Полное время (все строки получены)
+            ttfr_times  = []   # Time-to-first-result (первая строка)
+            result_counts = []
+            timeout_hits  = 0
 
             for i in range(iterations):
                 try:
-                    # Для аналитических запросов параметры не нужны
-                    if qn in POSTGRES_ANALYTICAL_QUERIES:
-                        params = []
-                    else:
-                        # Для графовых запросов используем заранее сгенерированную пару из Neo4j
-                        userA, userB = self.user_pair_manager.get_user_pair(qn, i)
-                        params = self._build_pg_params(qn, userA, userB)
-                    
+                    params = (
+                        [] if qn in POSTGRES_ANALYTICAL_QUERIES
+                        else self._build_pg_params(
+                            qn, *self.user_pair_manager.get_user_pair(qn, i)
+                        )
+                    )
+
                     try:
-                        conn.rollback()  # Очищаем кеш соединения
-                    except:
+                        conn.rollback()
+                    except Exception:
                         pass
-                    
+
                     t0 = time.perf_counter()
-            
+
                     with conn.cursor() as cur:
+                        cur.execute(f"SET LOCAL statement_timeout = {timeout_ms};")
                         cur.execute(sql, params)
-                        count = 0
-                        for row in cur:
-                            count += 1
-                            
-                    t1 = time.perf_counter()
-                    
+
+                        # ── TTFR: время до первой строки ─────────────────
+                        first_row = cur.fetchone()
+                        t_ttfr = time.perf_counter()
+
+                        # ── FULL: дочитываем оставшиеся строки ───────────
+                        count = 1 if first_row is not None else 0
+                        while True:
+                            batch = cur.fetchmany(500)
+                            if not batch:
+                                break
+                            count += len(batch)
+
+                    t_full = time.perf_counter()
+
                     if i >= WARMUP_ITERATIONS:
-                        times.append(t1 - t0)
-                    
-                    results_counts.append(count)
-                                
+                        ttfr_times.append(t_ttfr - t0)
+                        full_times.append(t_full - t0)
+                    result_counts.append(count)
+
+                except psycopg2.errors.QueryCanceled:
+                    timeout_hits += 1
+                    log.warning(f"PG {qn} итер.{i+1}: TIMEOUT ({timeout_ms}ms) — пропуск")
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+
                 except Exception as e:
-                    log.error(f"PG {qn} ошибка (итерация {i+1}): {e}")
+                    log.error(f"PG {qn} ошибка (итер.{i+1}): {e}")
                     try:
                         conn.close()
-                    except:
+                    except Exception:
                         pass
                     conn = self.connect_postgres()
                     if conn is None:
-                        log.error("Не удалось восстановить соединение с PostgreSQL")
+                        log.error("Не удалось восстановить соединение PG")
                         pbar.close()
                         return False
-                
+
                 pbar.update(1)
 
             pbar.close()
-            
+
+            if timeout_hits:
+                log.warning(f"PG {qn}: {timeout_hits}/{iterations} итераций — таймаут")
+
+            # ── COMPUTE-ONLY: EXPLAIN ANALYZE (server-side, без передачи строк) ──
+            compute_times = []
+            if full_times and self.measure_compute and not self.count_only:
+                explain_sql = f"EXPLAIN (ANALYZE, TIMING ON, FORMAT JSON) {sql}"
+                n_explain = min(3, max(1, len(full_times)))
+                for j in range(n_explain):
+                    try:
+                        conn.rollback()
+                        exp_params = (
+                            [] if qn in POSTGRES_ANALYTICAL_QUERIES
+                            else self._build_pg_params(
+                                qn, *self.user_pair_manager.get_user_pair(qn, j)
+                            )
+                        )
+                        with conn.cursor() as cur:
+                            cur.execute(f"SET LOCAL statement_timeout = {timeout_ms * 3};")
+                            cur.execute(explain_sql, exp_params)
+                            plan_raw = cur.fetchone()[0]
+                            # psycopg2 возвращает EXPLAIN FORMAT JSON как строку TEXT
+                            plan = json.loads(plan_raw) if isinstance(plan_raw, str) else plan_raw
+                            exec_ms = plan[0]["Execution Time"]  # мс (server-side)
+                            compute_times.append(exec_ms / 1000.0)  # → секунды
+                    except Exception as e:
+                        log.debug(f"PG EXPLAIN ANALYZE {qn} iter{j}: {e}")
+
+            avg_cnt = sum(result_counts) / len(result_counts) if result_counts else 0
             self.results["postgres"][qn] = self._pack_result(
-                desc, times, sum(results_counts) / len(results_counts) if results_counts else 0, iterations
+                desc, full_times, avg_cnt, iterations,
+                timeout_hits=timeout_hits, ttfr_times=ttfr_times,
+                compute_times=compute_times,
             )
 
-        try: 
+        try:
             conn.close()
-        except: 
+        except Exception:
             pass
-        
+
         return True
 
+    # ─────────────────────────────────────────────────────────────────────────
+    # NEO4J BENCHMARKS
+    # ─────────────────────────────────────────────────────────────────────────
+
     def run_neo4j_benchmarks(self):
-        """Запуск всех запросов Neo4j (базовых и аналитических)"""
+        """Запуск запросов Neo4j.
+
+        Особенности:
+        - Поддержка всех категорий: транзакционные, аналитические,
+          deep-graph, neo4j-advantage
+        - count_only режим
+        - Двойной хронометраж:
+            TTFR = result_available_after из ResultSummary (server-side, мс)
+                   Это время на сервере до того, как первая запись была
+                   готова к передаче клиенту — чистое compute-время.
+            full  = время Python от run() до последней записи
+        """
         driver = self.connect_neo4j()
         if driver is None:
             log.error("Neo4j недоступен")
             return False
-        
-        all_neo4j_queries = {**NEO4J_QUERIES, **NEO4J_ANALYTICAL_QUERIES}
-        
+
+        all_neo4j_queries = {
+            **NEO4J_QUERIES,
+            **NEO4J_ANALYTICAL_QUERIES,
+            **NEO4J_DEEP_QUERIES,
+            **NEO4J_NEO4J_ADVANTAGE_QUERIES,
+        }
+
         for qn in self.query_runs_config:
             if qn not in all_neo4j_queries:
                 continue
-                
-            qi = all_neo4j_queries[qn]
+
+            qi         = all_neo4j_queries[qn]
             iterations = self.query_runs_config.get(qn, 1)
-            query = qi["query"]
-            
+            query      = qi["query"]
+            desc       = qi.get("description", "")
+
+            if self.count_only:
+                query = self._wrap_neo_count_only(query)
+                desc  = f"[count-only] {desc}"
+
             pbar = tqdm(total=iterations, desc=f"Neo4j {qn}", ncols=100)
-            times = []
-            results_counts = []
-            
+            full_times   = []
+            ttfr_times   = []   # server-side result_available_after (сек)
+            result_counts = []
+
             session = driver.session()
-            
+
             for i in range(iterations):
-                try:                    
-                    # Для аналитических запросов параметры не нужны
-                    if qn in NEO4J_ANALYTICAL_QUERIES:
-                        params = {}
-                    else:
-                        # Для графовых запросов используем ТУ ЖЕ САМУЮ пару, что и в PostgreSQL
-                        userA, userB = self.user_pair_manager.get_user_pair(qn, i)
-                        params = self._build_neo_params(qn, userA, userB)
-                    
+                try:
+                    params = (
+                        {} if qn in NEO4J_ANALYTICAL_QUERIES
+                        else self._build_neo_params(
+                            qn, *self.user_pair_manager.get_user_pair(qn, i)
+                        )
+                    )
+
                     t0 = time.perf_counter()
-                                
-                    result = session.run(query, params)
-                    count = 0
-                    for record in result:
-                        count += 1
-                    
-                    t1 = time.perf_counter()
-                    
-                    results_counts.append(count)
-                    
+
+                    # Запускаем запрос и собираем все записи
+                    result  = session.run(query, params)
+                    records = list(result)         # materialize → triggers full fetch
+                    summary = result.consume()     # получаем сводку с timing
+
+                    t_full = time.perf_counter()
+
+                    # ── Server-side TTFR ──────────────────────────────────
+                    # result_available_after: мс от получения запроса сервером
+                    # до момента, когда первая запись стала доступна клиенту.
+                    # -1 означает «не поддерживается» (старый драйвер или сервер).
+                    raf_ms = getattr(summary, "result_available_after", -1)
+                    if raf_ms is not None and raf_ms >= 0:
+                        ttfr_s = raf_ms / 1000.0
+                    else:
+                        ttfr_s = None  # Недоступно — не записываем
+
+                    count = len(records)
+                    result_counts.append(count)
+
                     if i >= WARMUP_ITERATIONS:
-                        times.append(t1 - t0)
+                        full_times.append(t_full - t0)
+                        if ttfr_s is not None:
+                            ttfr_times.append(ttfr_s)
 
                 except Exception as e:
-                    log.error("Neo4j %s ошибка (итерация %d): %s", qn, i+1, e)
-                
+                    log.error("Neo4j %s ошибка (итер.%d): %s", qn, i + 1, e)
+
                 pbar.update(1)
-            
-            session.close()
+
             pbar.close()
-            
+
+            # ── COMPUTE-ONLY: COUNT-wrapper (сервер считает, клиент получает 1 строку) ──
+            compute_times = []
+            if full_times and self.measure_compute and not self.count_only:
+                count_query = self._wrap_neo_count_only(query)
+                n_compute = min(3, max(1, len(full_times)))
+                for j in range(n_compute):
+                    try:
+                        params_c = (
+                            {} if qn in NEO4J_ANALYTICAL_QUERIES
+                            else self._build_neo_params(
+                                qn, *self.user_pair_manager.get_user_pair(qn, j)
+                            )
+                        )
+                        t0_c = time.perf_counter()
+                        result_c = session.run(count_query, params_c)
+                        list(result_c)
+                        compute_times.append(time.perf_counter() - t0_c)
+                    except Exception as e:
+                        log.debug(f"Neo4j compute-only {qn} iter{j}: {e}")
+
+            session.close()
+
+            avg_cnt = sum(result_counts) / len(result_counts) if result_counts else 0
             self.results["neo4j"][qn] = self._pack_result(
-                qi.get("description", ""), 
-                times, 
-                sum(results_counts) / len(results_counts) if results_counts else 0, 
-                iterations
+                desc, full_times, avg_cnt, iterations, ttfr_times=ttfr_times,
+                compute_times=compute_times,
             )
         
         driver.close()
         return True
 
     def _build_pg_params(self, qn, A, B):
+        # Базовые транзакционные запросы
         if qn == "simple_friends":
             return [A, A]
         if qn == "friends_of_friends":
@@ -713,9 +961,28 @@ class BenchmarkRunner:
             return [A, A, A, A]
         if qn == "shortest_path":
             return [A, A, B]
+        # Deep graph запросы
+        if qn == "deep_traversal_3hop":
+            return [A, A, A, A]          # WHERE user_id=%s OR friend_id=%s … WHERE neighbor != %s
+        if qn == "triangle_count":
+            return [A, A, A]             # CASE user_id=%s … WHERE user_id=%s OR friend_id=%s
+        if qn == "shortest_path_length":
+            return [A, B]                # двусторонний BFS: старт A, старт B
+        if qn == "jaccard_similarity":
+            return [A, A, A, B, B, B]    # a_friends × 3, b_friends × 3
+        # Neo4j-advantage запросы
+        if qn == "bfs_5hop":
+            return [A, A, A, A]          # reach: CASE %s, WHERE %s OR %s … WHERE neighbor != %s
+        if qn == "path_count_3hop":
+            return [A, A, A, A, B, A]    # hop1×3, hop2: !=A, hop3: =B, !=A
+        if qn == "ego_density":
+            return [A, A, A]             # CASE %s, WHERE %s OR %s
+        if qn == "mutual_reachable_3hop":
+            return [A, A, A, B, B, B, A, B]  # reach_a×3, reach_b×3, WHERE !=A !=B
         return []
 
     def _build_neo_params(self, qn, A, B):
+        # Базовые транзакционные запросы
         if qn == "simple_friends":
             return {"user_id": A}
         if qn == "friends_of_friends":
@@ -726,30 +993,97 @@ class BenchmarkRunner:
             return {"user_id": A}
         if qn == "shortest_path":
             return {"userA": A, "userB": B}
+        # Deep graph запросы
+        if qn == "deep_traversal_3hop":
+            return {"user_id": A}
+        if qn == "triangle_count":
+            return {"user_id": A}
+        if qn == "shortest_path_length":
+            return {"userA": A, "userB": B}
+        if qn == "jaccard_similarity":
+            return {"userA": A, "userB": B}
+        # Neo4j-advantage запросы
+        if qn == "bfs_5hop":
+            return {"user_id": A}
+        if qn == "path_count_3hop":
+            return {"userA": A, "userB": B}
+        if qn == "ego_density":
+            return {"user_id": A}
+        if qn == "mutual_reachable_3hop":
+            return {"userA": A, "userB": B}
         return {}
 
-    def _pack_result(self, desc, times, avg_count, iterations):
+    def _pack_result(self, desc, times, avg_count, iterations, timeout_hits=0, ttfr_times=None, compute_times=None):
+        """Упаковывает результаты замеров в словарь.
+
+        Args:
+            desc:           описание запроса
+            times:          список времён полного выполнения (секунды), без warmup
+            avg_count:      среднее кол-во строк в результате
+            iterations:     полное число итераций (включая warmup)
+            timeout_hits:   кол-во таймаутов
+            ttfr_times:     список времён до первой строки (секунды), без warmup.
+                            Для Neo4j — server-side result_available_after / 1000.
+                            Для PG    — время до fetchone().
+                            None / [] → поле не добавляется в результат.
+            compute_times:  server-side compute-only время (без передачи строк клиенту).
+                            PG  — из EXPLAIN (ANALYZE, TIMING ON) "Execution Time" / 1000.
+                            Neo4j — время выполнения COUNT-wrapper запроса.
+                            None / [] → поле не добавляется в результат.
+        """
+        base = {
+            "description": desc,
+            "iterations": iterations,
+            "avg_results_count": avg_count,
+        }
+        if timeout_hits > 0:
+            base["timeout_hits"] = timeout_hits
+
         if not times:
-            return {
-                "description": desc,
-                "iterations": iterations,
+            result = {
+                **base,
                 "times": [],
                 "min_time": None,
                 "max_time": None,
                 "avg_time": None,
                 "std_time": None,
-                "avg_results_count": avg_count
             }
-        return {
-            "description": desc,
-            "iterations": iterations,
-            "times": times,
-            "min_time": min(times),
-            "max_time": max(times),
-            "avg_time": statistics.mean(times),
-            "std_time": statistics.stdev(times) if len(times) > 1 else 0.0,
-            "avg_results_count": avg_count
-        }
+        else:
+            result = {
+                **base,
+                "times": times,
+                "min_time": min(times),
+                "max_time": max(times),
+                "avg_time": statistics.mean(times),
+                "std_time": statistics.stdev(times) if len(times) > 1 else 0.0,
+                "avg_results_count": avg_count,
+            }
+
+        # ── TTFR (Time To First Result) ───────────────────────────────────────
+        if ttfr_times:
+            result["ttfr_times"] = ttfr_times
+            result["ttfr_avg"]   = statistics.mean(ttfr_times)
+            result["ttfr_min"]   = min(ttfr_times)
+            result["ttfr_max"]   = max(ttfr_times)
+            result["ttfr_std"]   = statistics.stdev(ttfr_times) if len(ttfr_times) > 1 else 0.0
+            if result.get("avg_time") is not None:
+                tail = [max(0.0, full - ttfr) for full, ttfr in zip(times, ttfr_times)]
+                if tail:
+                    result["tail_after_first_times"] = tail
+                    result["tail_after_first_avg"] = statistics.mean(tail)
+                    result["tail_after_first_min"] = min(tail)
+                    result["tail_after_first_max"] = max(tail)
+                    result["tail_after_first_std"] = statistics.stdev(tail) if len(tail) > 1 else 0.0
+
+        # ── COMPUTE (server-side, без передачи строк) ─────────────────────────
+        if compute_times:
+            result["compute_times"] = compute_times
+            result["compute_avg"]   = statistics.mean(compute_times)
+            result["compute_min"]   = min(compute_times)
+            result["compute_max"]   = max(compute_times)
+            result["compute_std"]   = statistics.stdev(compute_times) if len(compute_times) > 1 else 0.0
+
+        return result
 
     def calculate_efficiency(self):
         """Расчет коэффициентов эффективности для всех запросов"""
@@ -796,7 +1130,12 @@ class BenchmarkRunner:
     
     def _add_dataset_size_to_metadata(self):
         """Добавляет информацию о размере выборки в метаданные"""
-        if "postgres" in self.database_metrics:
+        pg_metrics = self.database_metrics.get("postgres", {})
+        neo_metrics = self.database_metrics.get("neo4j", {})
+        if (
+            pg_metrics.get("users_count", 0) > 0
+            and pg_metrics.get("friendships_count", 0) > 0
+        ):
             pg_metrics = self.database_metrics["postgres"]
             self.results["metadata"]["dataset_size"] = {
                 "users_count": pg_metrics.get("users_count", 0),
@@ -804,7 +1143,10 @@ class BenchmarkRunner:
                 "avg_friends_per_user": pg_metrics.get("avg_friends_per_user", 0),
                 "source": "postgres"
             }
-        elif "neo4j" in self.database_metrics:
+        elif (
+            neo_metrics.get("users_count", 0) > 0
+            and neo_metrics.get("friendships_count", 0) > 0
+        ):
             neo_metrics = self.database_metrics["neo4j"]
             self.results["metadata"]["dataset_size"] = {
                 "users_count": neo_metrics.get("users_count", 0),
@@ -896,20 +1238,28 @@ def main():
     parser.add_argument("setup_config", nargs="?", default="unknown", help="Конфигурация окружения")
     parser.add_argument("dataset", nargs="?", default="unknown", help="Название датасета")
     parser.add_argument("--seed", type=int, default=None, help="Seed для случайных чисел")
-    parser.add_argument("--config", type=str, required=True, help="Путь к JSON конфигурации тестов (содержит только query_runs)")
+    parser.add_argument("--config", type=str, required=True, help="Путь к JSON конфигурации тестов")
     parser.add_argument("--output", type=str, help="Путь для сохранения результатов")
+    parser.add_argument(
+        "--count-only", action="store_true", default=False,
+        help="Режим только подсчёта: замеряем время вычисления без передачи строк клиенту"
+    )
+    parser.add_argument(
+        "--measure-compute", action="store_true", default=False,
+        help="Дополнительно выполнить profiling/count-wrapper замеры compute_avg. По умолчанию выключено."
+    )
     args = parser.parse_args()
+    run_seed = args.seed if args.seed is not None else random.SystemRandom().randrange(1, 2**32)
 
     log.info("🎯 Benchmark: PostgreSQL vs Neo4j")
     log.info("Датасет: %s", args.dataset)
     log.info("Конфигурация докера: %s", args.setup_config)
     log.info("Конфигурационный файл: %s", args.config)
-    log.info("Методология: генерация пар через Neo4j (оптимизировано для больших данных)")
+    log.info("Режим count-only: %s", args.count_only)
+    log.info("Дополнительный compute/profiling замер: %s", args.measure_compute)
 
-    # Устанавливаем seed если указан
-    if args.seed:
-        random.seed(args.seed)
-        log.info(f"Используется seed: {args.seed}")
+    random.seed(run_seed)
+    log.info(f"Используется seed запуска: {run_seed}")
 
     # Загружаем конфигурацию тестов
     config = {}
@@ -924,15 +1274,20 @@ def main():
     runner = BenchmarkRunner(
         dataset=args.dataset,
         config=config,
-        docker_config=args.setup_config
+        docker_config=args.setup_config,
+        count_only=args.count_only,
+        measure_compute=args.measure_compute,
+        seed=run_seed,
     )
 
     # Собираем метрики баз данных
     runner.collect_database_metrics()
+    if not runner.validate_database_metrics():
+        return 1
 
     # Генерируем пары пользователей ОДИН РАЗ через Neo4j
     log.info("\n🎲 Генерация пользовательских пар через Neo4j...")
-    if not runner.generate_user_pairs(seed=args.seed):
+    if not runner.generate_user_pairs(seed=run_seed):
         log.error("❌ Не удалось сгенерировать пары пользователей через Neo4j")
         # Пробуем через PostgreSQL как fallback
         log.info("Пробуем через PostgreSQL...")

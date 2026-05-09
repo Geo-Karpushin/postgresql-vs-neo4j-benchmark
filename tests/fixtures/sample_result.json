@@ -1,0 +1,20 @@
+{
+  "metadata": {
+    "dataset": "sample",
+    "iterations": 3
+  },
+  "postgres": {
+    "friends_of_friends": {
+      "description": "sample",
+      "times": [0.01, 0.02],
+      "avg_results_count": 100
+    }
+  },
+  "neo4j": {
+    "friends_of_friends": {
+      "description": "sample",
+      "times": [0.03, 0.04],
+      "avg_results_count": 100
+    }
+  }
+}

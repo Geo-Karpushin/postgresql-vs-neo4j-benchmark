@@ -8,6 +8,15 @@
 import subprocess
 import sys
 import time
+import random
+import fcntl
+from contextlib import contextmanager
+
+# Принудительно UTF-8 на Windows (cp1251 не поддерживает эмодзи)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import json
 import logging
 import os
@@ -24,12 +33,13 @@ BASE_DIR = Path(__file__).parent.parent.resolve()  # Корень проекта
 DATA_DIR = BASE_DIR / "generated"
 SCRIPTS_DIR = BASE_DIR / "scripts"
 RESULTS_DIR = BASE_DIR / "results"
+RUN_LOCK_FILE = BASE_DIR / ".benchmark.lock"
 DOCKER_RETRIES = 3
 DOCKER_BACKOFF = 2
 
 ORDERED_SIZES_VARIED = [
     "super-tiny",
-    "tiny", 
+    "tiny",
     "very-small",
     "small",
     "medium",
@@ -43,16 +53,28 @@ DATASETS_CONFIG_VARIED = {
         "avg_friends": 10,
         "iterations": 1,
         "query_runs": {
+            # Стандартные транзакционные (1-2 hop)
             "simple_friends": 50,
             "friends_of_friends": 100,
             "mutual_friends": 50,
             "friend_recommendations": 30,
             "shortest_path": 10,
+            # Аналитические
             "cohort_analysis": 10,
             "social_cities": 10,
             "age_gap_analysis": 10,
             "network_growth": 6,
-            "age_clustering": 6
+            "age_clustering": 6,
+            # Deep graph (3+ hop, паттерны)
+            "deep_traversal_3hop": 10,
+            "triangle_count": 10,
+            "shortest_path_length": 8,
+            "jaccard_similarity": 10,
+            # Neo4j-advantage (нативный BFS, плотность эго-сети, двойная достижимость)
+            "bfs_5hop": 8,
+            "path_count_3hop": 8,
+            "ego_density": 8,
+            "mutual_reachable_3hop": 8,
         }
     },
     "tiny": {
@@ -69,7 +91,15 @@ DATASETS_CONFIG_VARIED = {
             "social_cities": 8,
             "age_gap_analysis": 8,
             "network_growth": 6,
-            "age_clustering": 6
+            "age_clustering": 6,
+            "deep_traversal_3hop": 8,
+            "triangle_count": 8,
+            "shortest_path_length": 6,
+            "jaccard_similarity": 8,
+            "bfs_5hop": 6,
+            "path_count_3hop": 6,
+            "ego_density": 6,
+            "mutual_reachable_3hop": 6,
         }
     },
     "very-small": {
@@ -86,7 +116,15 @@ DATASETS_CONFIG_VARIED = {
             "social_cities": 6,
             "age_gap_analysis": 6,
             "network_growth": 6,
-            "age_clustering": 6
+            "age_clustering": 6,
+            "deep_traversal_3hop": 6,
+            "triangle_count": 6,
+            "shortest_path_length": 5,
+            "jaccard_similarity": 6,
+            "bfs_5hop": 5,
+            "path_count_3hop": 5,
+            "ego_density": 5,
+            "mutual_reachable_3hop": 5,
         }
     },
     "small": {
@@ -103,7 +141,15 @@ DATASETS_CONFIG_VARIED = {
             "social_cities": 6,
             "age_gap_analysis": 6,
             "network_growth": 6,
-            "age_clustering": 6
+            "age_clustering": 6,
+            "deep_traversal_3hop": 5,
+            "triangle_count": 5,
+            "shortest_path_length": 5,
+            "jaccard_similarity": 5,
+            "bfs_5hop": 5,
+            "path_count_3hop": 5,
+            "ego_density": 5,
+            "mutual_reachable_3hop": 5,
         }
     },
     "medium": {
@@ -115,12 +161,22 @@ DATASETS_CONFIG_VARIED = {
             "friends_of_friends": 40,
             "mutual_friends": 20,
             "friend_recommendations": 12,
-            # "shortest_path": 6,
+            # shortest_path отключён при medium+ (взрывной рост BFS в PG)
             "cohort_analysis": 6,
             "social_cities": 6,
             "age_gap_analysis": 6,
             "network_growth": 6,
-            "age_clustering": 6
+            "age_clustering": 6,
+            # deep_traversal_3hop при medium выдаёт тысячи узлов — используем count_only
+            "deep_traversal_3hop": 5,
+            "triangle_count": 5,
+            "shortest_path_length": 4,
+            "jaccard_similarity": 5,
+            # Neo4j-advantage: уменьшаем число итераций — 5-hop BFS в PG дорог
+            "bfs_5hop": 4,
+            "path_count_3hop": 4,
+            "ego_density": 4,
+            "mutual_reachable_3hop": 4,
         }
     },
     "large": {
@@ -132,12 +188,21 @@ DATASETS_CONFIG_VARIED = {
             "friends_of_friends": 7,
             "mutual_friends": 7,
             "friend_recommendations": 7,
-            # "shortest_path": 5,
             "cohort_analysis": 5,
             "social_cities": 5,
             "age_gap_analysis": 5,
             "network_growth": 5,
-            "age_clustering": 5
+            "age_clustering": 5,
+            # deep graph при large — только count_only режим, иначе взрыв данных
+            "deep_traversal_3hop": 4,
+            "triangle_count": 4,
+            "shortest_path_length": 4,
+            "jaccard_similarity": 4,
+            # Neo4j-advantage при large: итераций мало, таймаут для PG защищает
+            "bfs_5hop": 3,
+            "path_count_3hop": 3,
+            "ego_density": 3,
+            "mutual_reachable_3hop": 3,
         }
     },
     "x-large": {
@@ -149,18 +214,67 @@ DATASETS_CONFIG_VARIED = {
             "friends_of_friends": 7,
             "mutual_friends": 7,
             "friend_recommendations": 7,
-            # "shortest_path": 5,
             "cohort_analysis": 5,
             "social_cities": 5,
             "age_gap_analysis": 5,
             "network_growth": 5,
-            "age_clustering": 5
+            "age_clustering": 5,
+            "deep_traversal_3hop": 3,
+            "triangle_count": 3,
+            "shortest_path_length": 3,
+            "jaccard_similarity": 3,
+            # Neo4j-advantage при x-large: PG, скорее всего, упрётся в таймаут
+            "bfs_5hop": 3,
+            "path_count_3hop": 3,
+            "ego_density": 3,
+            "mutual_reachable_3hop": 3,
         }
     }
 }
 
 # Конфигурации инфраструктуры (от бедной к богатой)
 CONFIGS = ["poor", "medium", "rich"]
+
+
+@contextmanager
+def acquire_run_lock(owner: str):
+    """Не даёт двум benchmark-режимам одновременно перезапускать Docker."""
+    RUN_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(RUN_LOCK_FILE, "w", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"Другой benchmark-процесс уже держит lock: {RUN_LOCK_FILE}. "
+                "Дождитесь завершения текущего запуска."
+            ) from exc
+        lock_file.write(f"{owner} pid={os.getpid()} started={datetime.now().isoformat()}\n")
+        lock_file.flush()
+        yield
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+# Шесть запросов для статьи: 3 класса, где ожидается преимущество Neo4j,
+# и 3 класса, где ожидается преимущество PostgreSQL. Остальные запросы остаются
+# в benchmark_queries.py и могут запускаться через ручной JSON-конфиг.
+ARTICLE_QUERY_NAMES = (
+    "shortest_path_length",
+    "bfs_5hop",
+    "mutual_reachable_3hop",
+    "friends_of_friends",
+    "friend_recommendations",
+    "cohort_analysis",
+)
+
+for _size_config in DATASETS_CONFIG_VARIED.values():
+    _query_runs = _size_config.get("query_runs", {})
+    _size_config["query_runs"] = {
+        query_name: _query_runs[query_name]
+        for query_name in ARTICLE_QUERY_NAMES
+        if query_name in _query_runs
+    }
 
 # Настройка логирования
 def setup_logging(config_name: str = "all", dataset_config: str = "varied"):
@@ -185,16 +299,20 @@ class DockerManager:
     def __init__(self, config_name: str = "medium", log=None):
         self.config_name = config_name
         self.config_file = f"{config_name}.yaml"
-        self.project_name = "database-benchmark"
+        self.project_name = "postgresql-vs-neo4j-benchmark"
         self.log = log or logging.getLogger()
-        
+
     @property
     def container_names(self) -> Dict[str, str]:
-        """Имена контейнеров и volumes."""
+        """Имена контейнеров и volumes.
+
+        Контейнеры задаются явно через container_name: в YAML → database-benchmark-*
+        Volumes именуются по Compose-проекту (директории) → postgresql-vs-neo4j-benchmark_*
+        """
         return {
-            "neo4j": f"{self.project_name}-neo4j-1",
+            "neo4j": "database-benchmark-neo4j-1",
             "neo4j_volume": f"{self.project_name}_neo4j_data",
-            "postgres": f"{self.project_name}-postgres-1",
+            "postgres": "database-benchmark-postgres-1",
             "postgres_volume": f"{self.project_name}_postgres_data",
         }
     
@@ -207,12 +325,18 @@ class DockerManager:
         return result
     
     def start(self) -> None:
-        """Запустить docker-compose."""
+        """Запустить docker-compose.
+
+        Сначала делаем 'down' для гарантированно чистого состояния
+        (убираем остановленные контейнеры И сеть), затем 'up'.
+        """
         self.log.info(f"🚀 Запуск docker-compose: {self.config_file}")
-        
+
         if not os.path.exists(self.config_file):
             raise FileNotFoundError(f"Конфиг не найден: {self.config_file}")
-        
+
+        # Тихо сносим старое состояние
+        self.run_command(f"docker-compose -f {self.config_file} down", check=False)
         self.run_command(f"docker-compose -f {self.config_file} up -d")
     
     def stop(self) -> None:
@@ -295,7 +419,14 @@ class DockerManager:
 class IncrementalTestingManager:
     """Менеджер инкрементального тестирования с догенерацией данных"""
     
-    def __init__(self, dataset_config: str = "varied", start_from: str = None, dry_run: bool = False, cleanup_needed: bool = True):
+    def __init__(
+        self,
+        dataset_config: str = "varied",
+        start_from: str = None,
+        dry_run: bool = False,
+        cleanup_needed: bool = True,
+        seed: Optional[int] = None,
+    ):
         """
         Инициализация менеджера тестирования
         
@@ -308,6 +439,7 @@ class IncrementalTestingManager:
         self.start_from = start_from
         self.dry_run = dry_run
         self.cleanup_needed = cleanup_needed
+        self.seed = seed
         self.base_path = DATA_DIR
         self.scripts_path = SCRIPTS_DIR
         
@@ -364,12 +496,24 @@ class IncrementalTestingManager:
         
         self.log.info("✅ Все необходимые скрипты найдены")
     
-    def run_cmd(self, cmd: List[str], capture: bool = False, check: bool = True) -> subprocess.CompletedProcess:
+    def run_cmd(
+        self,
+        cmd: List[str],
+        capture: bool = False,
+        check: bool = True,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess:
         """Запуск команд"""
         if self.dry_run:
             self.log.info(f"DRY RUN: {' '.join(cmd)}")
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        return subprocess.run(cmd, text=True, capture_output=capture, check=check)
+        # Передаём PYTHONIOENCODING=utf-8 всем дочерним процессам, чтобы эмодзи
+        # не вызывали UnicodeEncodeError на Windows-консоли с кодировкой cp1251
+        child_env = os.environ.copy()
+        child_env["PYTHONIOENCODING"] = "utf-8"
+        if extra_env:
+            child_env.update(extra_env)
+        return subprocess.run(cmd, text=True, capture_output=capture, check=check, env=child_env)
     
     def retry_cmd(self, cmd: List[str], retries: int = DOCKER_RETRIES, backoff: int = DOCKER_BACKOFF) -> bool:
         """Повторный запуск команды с backoff"""
@@ -469,6 +613,8 @@ class IncrementalTestingManager:
                 str(config.get("users", 50000)),
                 str(config.get("avg_friends", 15))
             ]
+            if self.seed is not None:
+                cmd.extend(["--seed", str(self.seed)])
             
             self.run_cmd(cmd)
             
@@ -491,7 +637,8 @@ class IncrementalTestingManager:
             incremental: Флаг инкрементальной загрузки
         """
         self.log.info(f"📦 Копирование датасета {size} в контейнеры...")
-        
+
+        # Имена из container_name: в YAML-файлах docker-compose
         postgres_container = "database-benchmark-postgres-1"
         neo4j_container = "database-benchmark-neo4j-1"
         
@@ -524,11 +671,13 @@ class IncrementalTestingManager:
              f"Копирование {source_desc} дружб -> Postgres"),
             (["docker", "exec", postgres_container, "chmod", "644", "/tmp/friendships.csv"],
              "Установка прав friendships.csv"),
-            (["docker", "exec", neo4j_container, "mkdir", "-p", f"/var/lib/neo4j/import/{size}"],
-             "Создание папки Neo4j"),
-            (["docker", "cp", str(users_file), f"{neo4j_container}:/var/lib/neo4j/import/{size}/users.csv"],
+            # Neo4j: копируем в /import/generated/ — путь, который использует load_data.py
+            # (file:///generated/users.csv → /import/generated/users.csv, т.к. import_dir=/import)
+            (["docker", "exec", neo4j_container, "mkdir", "-p", "/import/generated"],
+             "Создание папки /import/generated в Neo4j"),
+            (["docker", "cp", str(users_file), f"{neo4j_container}:/import/generated/{users_file.name}"],
              f"Копирование {source_desc} пользователей -> Neo4j"),
-            (["docker", "cp", str(friendships_file), f"{neo4j_container}:/var/lib/neo4j/import/{size}/friendships.csv"],
+            (["docker", "cp", str(friendships_file), f"{neo4j_container}:/import/generated/{friendships_file.name}"],
              f"Копирование {source_desc} дружб -> Neo4j")
         ]
         
@@ -556,8 +705,11 @@ class IncrementalTestingManager:
 
             if incremental:
                 cmd.append("--incremental")
-            
-            self.run_cmd(cmd)
+
+            metrics_file = (
+                RESULTS_DIR / self.dataset_config / "load_metrics" / f"load_{size}.json"
+            )
+            self.run_cmd(cmd, extra_env={"LOAD_METRICS_OUTPUT": str(metrics_file)})
             
             mode = "дозагрузка" if incremental else "загрузка"
             self.log.info(f"✅ {mode} данных {size} завершена")
@@ -578,55 +730,82 @@ class IncrementalTestingManager:
             self.log.error(f"❌ Ошибка проверки данных: {e}")
             return False
     
-    def run_benchmarks(self, infrastructure_config: str, size: str, iteration: int) -> Optional[Path]:
+    def run_benchmarks(
+        self,
+        infrastructure_config: str,
+        size: str,
+        iteration: int,
+        count_only: bool = False,
+        measure_compute: bool = False,
+    ) -> Optional[Path]:
         """
-        Запуск бенчмарков для конкретной конфигурации
-        
+        Запуск бенчмарков для конкретной конфигурации.
+
         Args:
-            infrastructure_config: Конфигурация инфраструктуры
+            infrastructure_config: Конфигурация инфраструктуры (poor/medium/rich)
             size: Размер датасета
             iteration: Номер итерации
+            count_only: Если True — только время вычисления (COUNT(*) wrap),
+                        без передачи строк клиенту
+            measure_compute: Если True — дополнительно запускает compute/profiling
+                             замеры. По умолчанию выключено.
         """
-        self.log.info(f"🚀 Запуск бенчмарков для {size} (итерация {iteration}, конфигурация: {infrastructure_config})...")
-        
+        mode_label = "count-only" if count_only else ("full+compute" if measure_compute else "full")
+        self.log.info(
+            f"🚀 Запуск бенчмарков [{mode_label}] для {size} "
+            f"(итерация {iteration}, конфигурация: {infrastructure_config})..."
+        )
+
         runner = self.scripts_path / "benchmark_runner.py"
         if not runner.exists():
             self.log.error("❌ Скрипт бенчмарков не найден")
             return None
-        
+
         # Получаем конфигурацию тестов
         size_config = self.config.get(size, {})
         query_runs = size_config.get("query_runs", {})
-        
+
         # Создаем временный конфиг файл
         config_file = self.base_path / f"benchmark_config_{infrastructure_config}_{size}_{iteration}.json"
         with open(config_file, 'w', encoding='utf-8') as f:
             json.dump(query_runs, f, indent=2)
-        
+
         # Создаем файл для результатов
         timestamp = int(time.time())
-        result_file = RESULTS_DIR / self.dataset_config / infrastructure_config / f"results_{size}_{iteration}_{timestamp}.json"
+        suffix = "_count_only" if count_only else ""
+        result_file = (
+            RESULTS_DIR / self.dataset_config / infrastructure_config
+            / f"results_{size}_{iteration}_{timestamp}{suffix}.json"
+        )
         result_file.parent.mkdir(parents=True, exist_ok=True)
-        
+
+        cmd = [
+            sys.executable, str(runner),
+            infrastructure_config,
+            size,
+            "--config", str(config_file),
+            "--output", str(result_file),
+        ]
+        if count_only:
+            cmd.append("--count-only")
+        if measure_compute:
+            cmd.append("--measure-compute")
+        if self.seed is not None:
+            cmd.extend(["--seed", str(self.seed)])
+
         try:
-            self.run_cmd([
-                sys.executable, str(runner),
-                infrastructure_config,
-                size,
-                "--config", str(config_file),
-                "--output", str(result_file)
-            ])
-            
+            self.run_cmd(cmd)
+
             # Удаляем временный конфиг
             config_file.unlink(missing_ok=True)
-            
+
             if result_file.exists():
-                self.log.info(f"✅ Бенчмарки завершены, результаты в {result_file}")
+                self.log.info(f"✅ Бенчмарки [{mode_label}] завершены, результаты в {result_file}")
                 return result_file
             else:
                 self.log.error("❌ Файл результатов не создан")
                 return None
-                
+
         except subprocess.CalledProcessError as e:
             self.log.error(f"❌ Ошибка выполнения бенчмарков: {e}")
             return None
@@ -680,7 +859,13 @@ class IncrementalTestingManager:
             self.log.error(f"❌ Ошибка при перезагрузке контейнеров: {e}")
             return False
     
-    def test_config_for_size(self, size: str, infrastructure_config: str) -> Dict[str, Any]:
+    def test_config_for_size(
+        self,
+        size: str,
+        infrastructure_config: str,
+        count_only: bool = False,
+        measure_compute: bool = False,
+    ) -> Dict[str, Any]:
         """
         Тестирование для конкретного размера и конфигурации инфраструктуры
         
@@ -716,7 +901,13 @@ class IncrementalTestingManager:
             iteration_start_time = time.time()
             
             # Шаг 8: Запуск бенчмарков
-            result_file = self.run_benchmarks(infrastructure_config, size, iteration)
+            result_file = self.run_benchmarks(
+                infrastructure_config,
+                size,
+                iteration,
+                count_only=count_only,
+                measure_compute=measure_compute,
+            )
             
             iteration_duration = time.time() - iteration_start_time
             
@@ -742,17 +933,21 @@ class IncrementalTestingManager:
         
         return config_results
     
-    def run_full_testing(self):
+    def run_full_testing(self, count_only: bool = False, measure_compute: bool = False):
         """Запуск полного тестирования в правильном порядке"""
         self.log.info(f"\n")
-        self.log.info("🚀 ЗАПУСК ПОЛНОГО ТЕСТИРОВАНИЯ (ИСПРАВЛЕННЫЙ ПОРЯДОК)")
-        self.log.info(f"📊 Конфигурация датасета: {self.dataset_config.upper()}")
-        self.log.info(f"🎯 Порядок: для каждой РАЗМЕРНОСТИ → три КОНФИГУРАЦИИ ДОКЕРА")
-        self.log.info(f"👁️  Режим dry-run: {'Да' if self.dry_run else 'Нет'}")
+        self.log.info("ЗАПУСК ПОЛНОГО ТЕСТИРОВАНИЯ")
+        self.log.info(f"Конфигурация датасета: {self.dataset_config.upper()}")
+        self.log.info(f"Порядок: для каждой РАЗМЕРНОСТИ -> три КОНФИГУРАЦИИ ДОКЕРА")
+        self.log.info(f"Режим dry-run: {'Да' if self.dry_run else 'Нет'}")
+        self.log.info(f"Режим count_only: {'Да' if count_only else 'Нет'}")
+        self.log.info(f"Дополнительный compute/profiling замер: {'Да' if measure_compute else 'Нет'}")
+        self.log.info(f"Seed: {self.seed}")
         self.log.info(f"\n")
         
         overall_start_time = time.time()
         all_results = {}
+        interrupted = False
         
         # Создаем директории для результатов
         for config in CONFIGS:
@@ -816,23 +1011,40 @@ class IncrementalTestingManager:
                 self.log.info(f"{'─'*60}")
                         
                 try:
-                    self.test_config_for_size(
+                    config_result = self.test_config_for_size(
                         size=size,
-                        infrastructure_config=config
+                        infrastructure_config=config,
+                        count_only=count_only,
+                        measure_compute=measure_compute,
                     )
+                    size_bucket = all_results.setdefault(size, {
+                        "size": size,
+                        "dataset_config": self.dataset_config,
+                        "users": size_config.get("users", 0),
+                        "avg_friends": size_config.get("avg_friends", 0),
+                        "infrastructure_results": {},
+                    })
+                    size_bucket["infrastructure_results"][config] = config_result
                     
                 except KeyboardInterrupt:
                     self.log.warning("⚠️ Тестирование прервано пользователем")
+                    interrupted = True
                     break
                 except Exception as e:
                     self.log.error(f"❌ Ошибка при тестировании {size}/{config}: {e}")
                     import traceback
                     traceback.print_exc()
+
+            if interrupted:
+                break
         
         # Общая сводка
         overall_duration = time.time() - overall_start_time
         self.log.info(f"\n{'='*80}")
-        self.log.info("🏁 ПОЛНОЕ ТЕСТИРОВАНИЕ ЗАВЕРШЕНО")
+        if interrupted:
+            self.log.info("🏁 ПОЛНОЕ ТЕСТИРОВАНИЕ ПРЕРВАНО")
+        else:
+            self.log.info("🏁 ПОЛНОЕ ТЕСТИРОВАНИЕ ЗАВЕРШЕНО")
         self.log.info(f"{'='*80}")
         
         self.log.info("📊 ОБЩАЯ СВОДКА:")
@@ -846,7 +1058,11 @@ class IncrementalTestingManager:
                 "dataset_config": self.dataset_config,
                 "start_from": self.start_from,
                 "dry_run": self.dry_run,
+                "seed": self.seed,
+                "count_only": count_only,
+                "measure_compute": measure_compute,
                 "total_duration": overall_duration,
+                "status": "interrupted" if interrupted else "completed",
                 "order": "РАЗМЕРНОСТЬ → КОНФИГУРАЦИИ ДОКЕРА"
             },
             "sizes_tested": self.sizes_to_process,
@@ -883,7 +1099,13 @@ class IncrementalTestingManager:
                 "total_iterations": 0,
                 "successful_iterations": 0,
                 "failed_iterations": 0,
-                "total_duration": size_data.get("total_duration", 0),
+                "total_duration": size_data.get(
+                    "total_duration",
+                    sum(
+                        cfg.get("total_duration", 0)
+                        for cfg in size_data.get("infrastructure_results", {}).values()
+                    ),
+                ),
                 "configs_completed": 0
             }
             
@@ -928,10 +1150,10 @@ class IncrementalTestingManager:
         self.log.info("─" * 60)
         
         # Заголовок
-        self.log.info(f"{'Размерность':<15} | ", end="")
-        for config in CONFIGS:
-            self.log.info(f"{config:<10} | ", end="")
-        self.log.info("Время")
+        header = f"{'Размерность':<15} | "
+        header += "".join(f"{config:<10} | " for config in CONFIGS)
+        header += "Время"
+        self.log.info(header)
         
         self.log.info("-" * 60)
         
@@ -941,18 +1163,26 @@ class IncrementalTestingManager:
                 continue
                 
             size_data = all_results[size_name]
-            self.log.info(f"{size_name:<15} | ", end="")
+            row = f"{size_name:<15} | "
             
             for config in CONFIGS:
                 if config in size_data.get("infrastructure_results", {}):
                     config_data = size_data["infrastructure_results"][config]
                     successful = config_data.get("successful_iterations", 0)
                     total = len(config_data.get("iterations", []))
-                    self.log.info(f"{successful}/{total:<8} | ", end="")
+                    row += f"{successful}/{total:<8} | "
                 else:
-                    self.log.info(f"{'0/0':<8} | ", end="")
+                    row += f"{'0/0':<8} | "
             
-            self.log.info(f"{size_data.get('total_duration', 0):.1f} сек")
+            duration = size_data.get(
+                "total_duration",
+                sum(
+                    cfg.get("total_duration", 0)
+                    for cfg in size_data.get("infrastructure_results", {}).values()
+                ),
+            )
+            row += f"{duration:.1f} сек"
+            self.log.info(row)
         
         self.log.info("-" * 60)
         
@@ -973,6 +1203,9 @@ def main():
         print("  --no-cleanup           Начать тестирование без очистки старого графа")
         print("  --dataset-config CONFIG Конфигурация датасета (varied)")
         print("  --dry-run              Тестовый запуск без выполнения команд")
+        print("  --count-only           Запустить альтернативный COUNT(*) workload")
+        print("  --measure-compute      Дополнительно выполнить compute/profiling замеры")
+        print("  --seed SEED            Seed генерации данных и тестовых пар")
         print("\nПОРЯДОК ИСПОЛНЕНИЯ:")
         print("  1. Одна очистка БД в самом начале")
         print("  2. Для каждой РАЗМЕРНОСТИ:")
@@ -992,7 +1225,10 @@ def main():
     dataset_config = "varied"
     dry_run = False
     cleanup_needed = True
-    
+    count_only = False
+    measure_compute = False
+    seed = random.SystemRandom().randrange(1, 2**32)
+
     i = 1
     while i < len(sys.argv):
         if sys.argv[i] == "--start-from" and i + 1 < len(sys.argv):
@@ -1007,21 +1243,32 @@ def main():
         elif sys.argv[i] == "--no-cleanup":
             cleanup_needed = False
             i += 1
+        elif sys.argv[i] == "--count-only":
+            count_only = True
+            i += 1
+        elif sys.argv[i] == "--measure-compute":
+            measure_compute = True
+            i += 1
+        elif sys.argv[i] == "--seed" and i + 1 < len(sys.argv):
+            seed = int(sys.argv[i + 1])
+            i += 2
         else:
-            print(f"❌ Неизвестный аргумент: {sys.argv[i]}")
+            print(f"Unknown argument: {sys.argv[i]}")
             return
-    
+
     try:
-        # Создаем менеджер тестирования
-        manager = IncrementalTestingManager(
-            dataset_config=dataset_config,
-            start_from=start_from,
-            dry_run=dry_run,
-            cleanup_needed=cleanup_needed
-        )
-        
-        # Запускаем полное тестирование
-        manager.run_full_testing()
+        with acquire_run_lock("dataset_manager"):
+            # Создаем менеджер тестирования
+            manager = IncrementalTestingManager(
+                dataset_config=dataset_config,
+                start_from=start_from,
+                dry_run=dry_run,
+                cleanup_needed=cleanup_needed,
+                seed=seed,
+            )
+
+            # Запускаем полное тестирование
+            manager.run_full_testing(count_only=count_only, measure_compute=measure_compute)
         
     except Exception as e:
         print(f"❌ Критическая ошибка: {e}")

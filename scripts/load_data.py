@@ -1,5 +1,10 @@
 import os
 import sys
+import json
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import traceback
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
@@ -17,11 +22,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def count_csv_records(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return max(0, sum(1 for _ in f) - 1)
+
 # ---------------- Configuration ----------------
 
 POSTGRES = {
     "host": "localhost",
-    "port": 5432,
+    "port": 5434,
     "database": "benchmark",
     "user": "postgres",
     "password": "password",
@@ -79,8 +89,8 @@ def load_postgres_full_parallel(csv_dir, result_queue):
             """, f)
         
         users_count = cur.rowcount
-        elapsed = time.time() - start_time
-        info(f"    ✓ [PostgreSQL] Пользователей загружено: {users_count:,} ({elapsed:.2f} сек)")
+        users_elapsed = time.time() - start_time
+        info(f"    ✓ [PostgreSQL] Пользователей загружено: {users_count:,} ({users_elapsed:.2f} сек)")
 
         # 3. Загрузка дружбы
         info("  • [PostgreSQL] COPY friendships.csv...")
@@ -93,20 +103,25 @@ def load_postgres_full_parallel(csv_dir, result_queue):
             """, f)
         
         friends_count = cur.rowcount
-        elapsed = time.time() - start_time
-        info(f"    ✓ [PostgreSQL] Связей загружено: {friends_count:,} ({elapsed:.2f} сек)")
+        friends_elapsed = time.time() - start_time
+        info(f"    ✓ [PostgreSQL] Связей загружено: {friends_count:,} ({friends_elapsed:.2f} сек)")
 
         cur.close()
         conn.close()
         
         info(f"✅ [PostgreSQL] Завершено: {users_count:,} пользователей, {friends_count:,} связей")
-        result_queue.put(("postgres", True, users_count, friends_count))
+        result_queue.put(("postgres", True, users_count, friends_count, {
+            "users_operations": users_count,
+            "relationships_operations": friends_count,
+            "users_seconds": users_elapsed,
+            "relationships_seconds": friends_elapsed,
+        }))
         return True
 
     except Exception as e:
         info(f"❌ [PostgreSQL] Ошибка COPY: {e}")
         traceback.print_exc()
-        result_queue.put(("postgres", False, 0, 0))
+        result_queue.put(("postgres", False, 0, 0, {}))
         return False
 
 def load_postgres_incremental_parallel(csv_dir, result_queue):
@@ -151,12 +166,12 @@ def load_postgres_incremental_parallel(csv_dir, result_queue):
         """)
         
         users_added = cur.rowcount
-        elapsed = time.time() - start_time
+        users_elapsed = time.time() - start_time
         
         cur.execute("SELECT COUNT(*) FROM users")
         total_users = cur.fetchone()[0]
         
-        info(f"    ✓ [PostgreSQL] Добавлено пользователей: {users_added:,}, всего: {total_users:,} ({elapsed:.2f} сек)")
+        info(f"    ✓ [PostgreSQL] Добавлено пользователей: {users_added:,}, всего: {total_users:,} ({users_elapsed:.2f} сек)")
 
         # 2. Загрузка дружбы с обработкой конфликтов
         info("  • [PostgreSQL] Загрузка новых связей...")
@@ -187,19 +202,24 @@ def load_postgres_incremental_parallel(csv_dir, result_queue):
         """)
         
         friends_added = cur.rowcount
-        elapsed = time.time() - start_time
+        friends_elapsed = time.time() - start_time
         
         cur.execute("SELECT COUNT(*) FROM friendships")
         total_friends = cur.fetchone()[0]
         
-        info(f"    ✓ [PostgreSQL] Добавлено связей: {friends_added:,}, всего: {total_friends:,} ({elapsed:.2f} сек)")
+        info(f"    ✓ [PostgreSQL] Добавлено связей: {friends_added:,}, всего: {total_friends:,} ({friends_elapsed:.2f} сек)")
 
         conn.commit()
         cur.close()
         conn.close()
         
         info(f"✅ [PostgreSQL] Инкрементальная загрузка завершена")
-        result_queue.put(("postgres", True, users_added, friends_added))
+        result_queue.put(("postgres", True, users_added, friends_added, {
+            "users_operations": users_added,
+            "relationships_operations": friends_added,
+            "users_seconds": users_elapsed,
+            "relationships_seconds": friends_elapsed,
+        }))
         return True
 
     except Exception as e:
@@ -208,7 +228,7 @@ def load_postgres_incremental_parallel(csv_dir, result_queue):
         if 'conn' in locals():
             conn.rollback()
             conn.close()
-        result_queue.put(("postgres", False, 0, 0))
+        result_queue.put(("postgres", False, 0, 0, {}))
         return False
 
 
@@ -250,8 +270,8 @@ def load_neo4j_full_parallel(csv_dir, result_queue, batch_size=10000):
             summary = result.consume()
             
             users_count = session.run("MATCH (u:User) RETURN count(u) AS c").single()["c"]
-            elapsed = time.time() - start_time
-            info(f"    ✓ [Neo4j] Пользователей загружено: {users_count:,} ({elapsed:.2f} сек)")
+            users_elapsed = time.time() - start_time
+            info(f"    ✓ [Neo4j] Пользователей загружено: {users_count:,} ({users_elapsed:.2f} сек)")
             
             # 2. Создаем индекс для ускорения поиска пользователей при создании связей
             info("  • [Neo4j] Создание индекса для user_id...")
@@ -279,18 +299,23 @@ def load_neo4j_full_parallel(csv_dir, result_queue, batch_size=10000):
 
             rels_count = session.run("MATCH ()-[r:FRIENDS_WITH]->() RETURN count(r) AS c").single()["c"]
             
-            elapsed = time.time() - start_time
-            info(f"    ✓ [Neo4j] Связей загружено: {rels_count:,} ({elapsed:.2f} сек)")
+            rels_elapsed = time.time() - start_time
+            info(f"    ✓ [Neo4j] Связей загружено: {rels_count:,} ({rels_elapsed:.2f} сек)")
         
         driver.close()
         info("✅ [Neo4j] Полная загрузка завершена успешно")
-        result_queue.put(("neo4j", True, users_count, rels_count))
+        result_queue.put(("neo4j", True, users_count, rels_count, {
+            "users_operations": users_count,
+            "relationships_operations": rels_count,
+            "users_seconds": users_elapsed,
+            "relationships_seconds": rels_elapsed,
+        }))
         return True
 
     except Exception as e:
         traceback.print_exc()
         info(f"❌ [Neo4j] Ошибка загрузки: {e}")
-        result_queue.put(("neo4j", False, 0, 0))
+        result_queue.put(("neo4j", False, 0, 0, {}))
         return False
 
 def load_neo4j_incremental_parallel(csv_dir, result_queue, batch_size=10000):
@@ -327,8 +352,8 @@ def load_neo4j_incremental_parallel(csv_dir, result_queue, batch_size=10000):
             result = session.run("MATCH (u:User) RETURN count(u) AS total")
             total_users = result.single()["total"]
             
-            elapsed = time.time() - start_time
-            info(f"    ✓ [Neo4j] Всего пользователей: {total_users:,} ({elapsed:.2f} сек)")
+            users_elapsed = time.time() - start_time
+            info(f"    ✓ [Neo4j] Всего пользователей: {total_users:,} ({users_elapsed:.2f} сек)")
             
             # 2. Загрузка НАПРАВЛЕННЫХ связей
             info("  • [Neo4j] Загрузка новых связей...")
@@ -352,18 +377,23 @@ def load_neo4j_incremental_parallel(csv_dir, result_queue, batch_size=10000):
 
             rels_count = session.run("MATCH ()-[r:FRIENDS_WITH]->() RETURN count(r) AS c").single()["c"]
             
-            elapsed = time.time() - start_time
-            info(f"    ✓ [Neo4j] Всего связей: {rels_count:,} ({elapsed:.2f} сек)")
+            rels_elapsed = time.time() - start_time
+            info(f"    ✓ [Neo4j] Всего связей: {rels_count:,} ({rels_elapsed:.2f} сек)")
         
         driver.close()
         info("✅ [Neo4j] Инкрементальная загрузка завершена успешно")
-        result_queue.put(("neo4j", True, total_users, rels_count))
+        result_queue.put(("neo4j", True, total_users, rels_count, {
+            "users_operations": count_csv_records(os.path.join(csv_dir, "new_users.csv")),
+            "relationships_operations": count_csv_records(os.path.join(csv_dir, "new_friendships.csv")),
+            "users_seconds": users_elapsed,
+            "relationships_seconds": rels_elapsed,
+        }))
         return True
 
     except Exception as e:
         traceback.print_exc()
         info(f"❌ [Neo4j] Ошибка инкрементальной загрузки: {e}")
-        result_queue.put(("neo4j", False, 0, 0))
+        result_queue.put(("neo4j", False, 0, 0, {}))
         return False
 
 
@@ -432,11 +462,17 @@ def load_dataset_parallel(incremental=False):
     # Собираем результаты
     results = {}
     while not result_queue.empty():
-        db_name, success, count1, count2 = result_queue.get()
+        item = result_queue.get()
+        if len(item) == 5:
+            db_name, success, count1, count2, metrics = item
+        else:
+            db_name, success, count1, count2 = item
+            metrics = {}
         results[db_name] = {
             "success": success,
             "count1": count1,
-            "count2": count2
+            "count2": count2,
+            "metrics": metrics,
         }
     
     total_elapsed = time.time() - total_start
@@ -468,6 +504,19 @@ def load_dataset_parallel(incremental=False):
     
     logger.info(f"\n⏱️  Общее время параллельной загрузки: {total_elapsed:.2f} секунд")
     logger.info("="*50)
+
+    metrics_output = os.environ.get("LOAD_METRICS_OUTPUT")
+    if metrics_output:
+        metrics_payload = {
+            "incremental": incremental,
+            "total_parallel_seconds": total_elapsed,
+            "postgres": results.get("postgres", {}),
+            "neo4j": results.get("neo4j", {}),
+        }
+        os.makedirs(os.path.dirname(metrics_output), exist_ok=True)
+        with open(metrics_output, "w", encoding="utf-8") as f:
+            json.dump(metrics_payload, f, ensure_ascii=False, indent=2)
+        logger.info(f"📝 Метрики загрузки сохранены: {metrics_output}")
     
     if pg_success and neo4j_success:
         if incremental:

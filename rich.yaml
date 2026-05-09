@@ -4,6 +4,7 @@ services:
   postgres:
     container_name: database-benchmark-postgres-1
     image: postgres:14
+    stop_grace_period: 10m
     
     deploy:
       resources:
@@ -20,7 +21,7 @@ services:
       POSTGRES_USER: postgres
 
     ports:
-      - "5432:5432"
+      - "5434:5432"
     
     command: >
       postgres
@@ -47,11 +48,11 @@ services:
     
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./generated:/generated:ro
 
   neo4j:
     container_name: database-benchmark-neo4j-1
     image: neo4j:5.26
+    stop_grace_period: 10m
     
     deploy:
       resources:
@@ -91,7 +92,6 @@ services:
       - neo4j_data:/data
       - neo4j_logs:/logs
       - neo4j_import:/import
-      - ./generated:/import/generated:ro
 
 networks:
   benchmark_network:

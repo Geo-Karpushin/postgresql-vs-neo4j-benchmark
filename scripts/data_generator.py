@@ -8,10 +8,17 @@
 - Создает отдельные файлы для новых данных (new_users.csv, new_friendships.csv)
 - Оптимизировано для скорости: использование векторных операций, эффективная работа с памятью
 """
+import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import argparse
 import json
 import logging
 import os
+import secrets
 from time import perf_counter
 from collections import defaultdict
 
@@ -29,6 +36,16 @@ except Exception:
 CITIES = ["Moscow", "SPb", "Novosibirsk", "Ekaterinburg", "Kazan"]
 CITY_PROBS = np.array([0.2, 0.15, 0.1, 0.1, 0.1], dtype=float)
 CITY_PROBS /= CITY_PROBS.sum()
+CURRENT_SEED = None
+RNG = np.random.default_rng()
+
+def set_seed(seed):
+    global CURRENT_SEED, RNG
+    CURRENT_SEED = int(seed)
+    RNG = np.random.default_rng(CURRENT_SEED)
+
+def rng():
+    return RNG
 
 # ----- util -----
 def ensure_writable(base_dir="generated"):
@@ -84,14 +101,14 @@ def fast_ba_prealloc(n: int, m: int):
             reservoir[r_ptr:r_ptr + d] = node
             r_ptr += d
 
-    rng = np.random.default_rng()
+    random_gen = rng()
 
     for new_node in tqdm(range(init_nodes, n), desc="Генерация связей"):
         # sample m targets preferentially from reservoir
         if r_ptr >= m:
-            targets = rng.choice(reservoir[:r_ptr], size=m, replace=False)
+            targets = random_gen.choice(reservoir[:r_ptr], size=m, replace=False)
         else:
-            targets = rng.choice(reservoir[:r_ptr], size=m, replace=True)
+            targets = random_gen.choice(reservoir[:r_ptr], size=m, replace=True)
         # add edges
         edges_u[e_ptr:e_ptr + m] = new_node
         edges_v[e_ptr:e_ptr + m] = targets
@@ -182,7 +199,7 @@ def fast_ba_continuation(existing_edges, existing_users_count, n_total, m):
             reservoir[r_ptr:r_ptr + d] = i
             r_ptr += d
     
-    rng = np.random.default_rng()
+    random_gen = rng()
     
     # Предварительное выделение памяти для новых рёбер
     est_new_edges = n_new * m
@@ -193,9 +210,9 @@ def fast_ba_continuation(existing_edges, existing_users_count, n_total, m):
     # Оптимизация: векторизованное обновление резервуара
     for new_node in tqdm(range(existing_users_count, n_total), desc="Достраивание связей"):
         if r_ptr >= m:
-            targets = rng.choice(reservoir[:r_ptr], size=m, replace=False)
+            targets = random_gen.choice(reservoir[:r_ptr], size=m, replace=False)
         else:
-            targets = rng.choice(reservoir[:r_ptr], size=m, replace=True)
+            targets = random_gen.choice(reservoir[:r_ptr], size=m, replace=True)
         
         # Добавляем рёбра
         new_edges_u[e_ptr:e_ptr + m] = new_node
@@ -269,7 +286,7 @@ def optimize_ba_continuation(existing_edges_df, existing_users_count, n_total, m
             reservoir[r_ptr:r_ptr + d] = i
             r_ptr += d
     
-    rng = np.random.default_rng()
+    random_gen = rng()
     
     # Предварительное выделение памяти для новых рёбер
     est_new_edges = n_new * m
@@ -281,11 +298,11 @@ def optimize_ba_continuation(existing_edges_df, existing_users_count, n_total, m
     for new_node in tqdm(range(existing_users_count, n_total), desc="Достраивание связей"):
         if r_ptr >= m:
             # Выбираем m целей без замены
-            idx = rng.choice(r_ptr, size=m, replace=False)
+            idx = random_gen.choice(r_ptr, size=m, replace=False)
             targets = reservoir[idx]
         else:
             # Если резервуар меньше m, выбираем с заменой
-            idx = rng.choice(r_ptr, size=m, replace=True)
+            idx = random_gen.choice(r_ptr, size=m, replace=True)
             targets = reservoir[idx]
         
         # Добавляем рёбра
@@ -387,13 +404,13 @@ def generate_and_save_fresh(n, avg_friends, chunk_size=1_000_000, use_parquet=Fa
     # 3) users df
     ids = np.arange(n, dtype=np.int64)
     names = np.array([f"User_{i}" for i in ids], dtype=object)
-    rng = np.random.default_rng()
-    ages = rng.integers(18, 70, size=n).astype(np.int64)
-    cities = rng.choice(CITIES, size=n, p=CITY_PROBS)
-    years = rng.integers(0, 6, size=n).astype(str)
-    months = np.char.zfill(rng.integers(1, 13, size=n).astype(str), 2)
-    days = np.char.zfill(rng.integers(1, 28, size=n).astype(str), 2)
-    dates = ("202" + years + "-" + months + "-" + days).astype(object)
+    random_gen = rng()
+    ages = random_gen.integers(18, 70, size=n).astype(np.int64)
+    cities = random_gen.choice(CITIES, size=n, p=CITY_PROBS)
+    years = random_gen.integers(0, 6, size=n).astype(str).astype(object)
+    months = np.char.zfill(random_gen.integers(1, 13, size=n).astype(str), 2).astype(object)
+    days = np.char.zfill(random_gen.integers(1, 28, size=n).astype(str), 2).astype(object)
+    dates = ("202" + years + "-" + months + "-" + days)
 
     users_df = pd.DataFrame({
         "user_id": ids,
@@ -445,9 +462,9 @@ def generate_and_save_fresh(n, avg_friends, chunk_size=1_000_000, use_parquet=Fa
             k = chunk.shape[0]
 
             # generate dates for this chunk
-            years = rng.integers(0, 6, size=k).astype(str)
-            months = np.char.zfill(rng.integers(1, 13, size=k).astype(str), 2)
-            days = np.char.zfill(rng.integers(1, 28, size=k).astype(str), 2)
+            years = random_gen.integers(0, 6, size=k).astype(str).astype(object)
+            months = np.char.zfill(random_gen.integers(1, 13, size=k).astype(str), 2).astype(object)
+            days = np.char.zfill(random_gen.integers(1, 28, size=k).astype(str), 2).astype(object)
             dates = ("202" + years + "-" + months + "-" + days)
 
             # build lines
@@ -471,7 +488,8 @@ def generate_and_save_fresh(n, avg_friends, chunk_size=1_000_000, use_parquet=Fa
         "num_users": int(n),
         "num_friendships": int(num_pairs),
         "avg_degree": float(2 * num_pairs / n),
-        "generated_from_scratch": True
+        "generated_from_scratch": True,
+        "seed": CURRENT_SEED,
     }
     with open(metadata_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
@@ -522,14 +540,14 @@ def extend_existing_optimized(existing_users, existing_friendships, metadata, n_
     num_new_pairs = new_pairs.shape[0] if len(new_edges_u) > 0 else 0
     
     # Создаём новых пользователей
-    rng = np.random.default_rng()
+    random_gen = rng()
     new_ids = np.arange(existing_count, n_target, dtype=np.int64)
     new_names = np.array([f"User_{i}" for i in new_ids], dtype=object)
-    new_ages = rng.integers(18, 70, size=n_new).astype(np.int64)
-    new_cities = rng.choice(CITIES, size=n_new, p=CITY_PROBS)
-    years = rng.integers(0, 6, size=n_new).astype(str)
-    months = np.char.zfill(rng.integers(1, 13, size=n_new).astype(str), 2)
-    days = np.char.zfill(rng.integers(1, 28, size=n_new).astype(str), 2)
+    new_ages = random_gen.integers(18, 70, size=n_new).astype(np.int64)
+    new_cities = random_gen.choice(CITIES, size=n_new, p=CITY_PROBS)
+    years = random_gen.integers(0, 6, size=n_new).astype(str)
+    months = np.char.zfill(random_gen.integers(1, 13, size=n_new).astype(str), 2)
+    days = np.char.zfill(random_gen.integers(1, 28, size=n_new).astype(str), 2)
     new_dates = ("202" + years + "-" + months + "-" + days).astype(object)
     
     new_users_df = pd.DataFrame({
@@ -586,9 +604,9 @@ def extend_existing_optimized(existing_users, existing_friendships, metadata, n_
             total_new = num_new_pairs
             
             # Генерируем все даты сразу
-            years = rng.integers(0, 6, size=num_new_pairs).astype(str)
-            months = np.char.zfill(rng.integers(1, 13, size=num_new_pairs).astype(str), 2)
-            days = np.char.zfill(rng.integers(1, 28, size=num_new_pairs).astype(str), 2)
+            years = random_gen.integers(0, 6, size=num_new_pairs).astype(str)
+            months = np.char.zfill(random_gen.integers(1, 13, size=num_new_pairs).astype(str), 2)
+            days = np.char.zfill(random_gen.integers(1, 28, size=num_new_pairs).astype(str), 2)
             all_dates = ("202" + years + "-" + months + "-" + days)
             
             # Записываем чанками
@@ -629,7 +647,8 @@ def extend_existing_optimized(existing_users, existing_friendships, metadata, n_
         "previous_friendships": int(len(existing_friendships)),
         "new_friendships": int(num_new_pairs),
         "generated_from_scratch": False,
-        "extended": True
+        "extended": True,
+        "seed": CURRENT_SEED,
     }
     
     with open(metadata_path, "w", encoding="utf-8") as f:
@@ -651,11 +670,16 @@ def parse_args():
     p.add_argument("--parquet", action="store_true", help="использовать формат Parquet")
     p.add_argument("--external-sort", action="store_true", 
                    help="использовать внешнюю сортировку (для очень больших наборов)")
+    p.add_argument("--seed", type=int, default=None,
+                   help="Seed генератора. Если не указан, создаётся случайный seed и сохраняется в metadata.json")
     return p.parse_args()
 
 def main():
     args = parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+    seed = args.seed if args.seed is not None else secrets.randbits(32)
+    set_seed(seed)
+    logging.info("Seed генерации: %s", seed)
     ensure_writable("generated")
     
     # Генерируем или достраиваем граф

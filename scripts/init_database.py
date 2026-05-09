@@ -4,6 +4,12 @@
 Только необходимые индексы для ускорения запросов
 """
 
+import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import logging
 import psycopg2
 from neo4j import GraphDatabase
@@ -22,7 +28,7 @@ class DatabaseConfig:
     """Конфигурация подключения"""
     POSTGRES_CONFIG = {
         "host": "localhost",
-        "port": 5432,
+        "port": 5434,
         "database": "benchmark",
         "user": "postgres",
         "password": "password",
@@ -51,9 +57,11 @@ class PostgresInitializer:
             with self._get_connection() as conn:
                 conn.autocommit = True
                 with conn.cursor() as cursor:
-                    # Таблицы без индексов для быстрой загрузки
+                    # Обычные logged-таблицы: данные должны переживать смену
+                    # docker-compose конфигураций. UNLOGGED быстрее грузятся,
+                    # но PostgreSQL обнуляет их после аварийной остановки.
                     cursor.execute("""
-                        CREATE UNLOGGED TABLE users (
+                        CREATE TABLE users (
                             user_id BIGSERIAL PRIMARY KEY,
                             name VARCHAR(100) NOT NULL,
                             age INTEGER,
@@ -63,7 +71,7 @@ class PostgresInitializer:
                     """)
                     
                     cursor.execute("""
-                        CREATE UNLOGGED TABLE friendships (
+                        CREATE TABLE friendships (
                             friendship_id BIGSERIAL PRIMARY KEY,
                             user_id INTEGER NOT NULL,
                             friend_id INTEGER NOT NULL,

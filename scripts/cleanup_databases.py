@@ -7,6 +7,12 @@ import subprocess
 import time
 import sys
 import os
+
+# Принудительно UTF-8 на Windows (cp1251 не поддерживает эмодзи)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import argparse
 from dataclasses import dataclass
 from typing import Dict, Optional
@@ -20,7 +26,7 @@ from neo4j import GraphDatabase, BoltDriver
 class DatabaseConfig:
     """Конфигурация подключения к базам данных."""
     postgres_host: str = "localhost"
-    postgres_port: int = 5432
+    postgres_port: int = 5434
     postgres_user: str = "postgres"
     postgres_password: str = "password"
     postgres_database: str = "benchmark"
@@ -36,30 +42,44 @@ class DockerManager:
     def __init__(self, config_name: str = "medium"):
         self.config_name = config_name
         self.config_file = f"{config_name}.yaml"
-        self.project_name = "database-benchmark"
-        
+        self.project_name = "postgresql-vs-neo4j-benchmark"
+
     @property
     def container_names(self) -> Dict[str, str]:
-        """Имена контейнеров и volumes."""
+        """Имена контейнеров и volumes.
+
+        Контейнеры задаются явно через container_name: в YAML → database-benchmark-*
+        Volumes именуются по Compose-проекту (директории) → postgresql-vs-neo4j-benchmark_*
+        """
         return {
-            "neo4j": f"{self.project_name}-neo4j-1",
+            "neo4j": "database-benchmark-neo4j-1",
             "neo4j_volume": f"{self.project_name}_neo4j_data",
-            "postgres": f"{self.project_name}-postgres-1",
+            "postgres": "database-benchmark-postgres-1",
             "postgres_volume": f"{self.project_name}_postgres_data",
         }
-    
+
     def run_command(self, cmd: str) -> None:
         """Выполнить команду с выводом."""
         print(f"$ {cmd}")
         subprocess.run(cmd, shell=True, check=True)
     
     def start(self) -> None:
-        """Запустить docker-compose."""
+        """Запустить docker-compose.
+
+        Сначала делаем 'down' для гарантированно чистого состояния
+        (убираем остановленные контейнеры И сеть), затем 'up'.
+        Это безопаснее, чем --force-recreate, который не пересоздаёт сеть.
+        """
         print(f"🚀 Запуск docker-compose: {self.config_file}")
-        
+
         if not os.path.exists(self.config_file):
             raise FileNotFoundError(f"Конфиг не найден: {self.config_file}")
-        
+
+        # Тихо сносим старое состояние (ошибки игнорируем — может уже всё упало)
+        subprocess.run(
+            f"docker-compose -f {self.config_file} down",
+            shell=True, check=False, capture_output=True
+        )
         self.run_command(f"docker-compose -f {self.config_file} up -d")
     
     def stop(self) -> None:
@@ -293,9 +313,9 @@ class DatabaseCleaner:
             
             # Шаг 3: Очистить Neo4j
             self.cleanup_neo4j()
-            
-            # Шаг 4: Перезапустить контейнеры
-            # self.restart_containers()
+
+            # Шаг 4: Перезапустить контейнеры (--force-recreate применяет текущий YAML)
+            self.restart_containers()
             
             print("\n🎉 ВСЁ ГОТОВО: обе базы полностью очищены")
             
