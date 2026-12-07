@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import sys
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1870,7 +1871,58 @@ def write_recovered_bulk_load_report(log_path, recovered_entries, out_dir=LOAD_M
     return path
 
 
+def plot_manuscript_figures(out_dir):
+    data, _ = load_all_benchmarks()
+    users = tuple(sorted(DEFAULT_USER_COUNT.values()))
+    rows_by_profile = {}
+    for profile in FOLDERS:
+        rows = data.get(profile, [])
+        results = {row["metadata"]["dataset_size"]["users_count"]: row for _, row in rows}
+        if len(rows) != len(users) or tuple(sorted(results)) != users:
+            raise ValueError(f"Expected seven historical dataset sizes for {profile}")
+        rows_by_profile[profile] = results
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for number, query in enumerate(FEATURED_ALL, start=1):
+        fig, ax = plt.subplots(figsize=(6.8, 3.2), layout="constrained")
+        for engine, label, suffix, linestyle in (
+            ("postgres", "PostgreSQL", "pg", "-"), ("neo4j", "Neo4j", "neo", "--")
+        ):
+            for profile, marker in zip(FOLDERS, ("o", "s", "^")):
+                times = [rows_by_profile[profile][size][engine][query]["avg_time"] for size in users]
+                ax.plot(users, [np.nan if time is None else time for time in times],
+                        label=f"{label}, {profile}", color=COLORS[f"{profile}_{suffix}"],
+                        linestyle=linestyle, marker=marker, markersize=3.6, linewidth=1.35)
+        ax.set(xlabel="Number of users", ylabel="Mean execution time (s)", xlim=(0, 525_000))
+        ax.set_xticks(users, [f"{size // 1_000}k" for size in users])
+        plt.setp(ax.get_xticklabels(), rotation=60, ha="right", fontsize=8)
+        ax.xaxis.get_major_ticks()[0].set_pad(22)
+        ax.grid(axis="y", color="#E2E7ED", linewidth=0.7)
+        ax.set_axisbelow(True)
+        handles, labels = ax.get_legend_handles_labels()
+        order = (0, 3, 1, 4, 2, 5)
+        ax.legend([handles[i] for i in order], [labels[i] for i in order],
+                  loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=8, frameon=False)
+        for extension in ("png", "svg"):
+            fig.savefig(out_dir / f"fig_{number}_{query}.{extension}", dpi=300)
+        plt.close(fig)
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Построение графиков бенчмарка")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--remeasure-dir", type=Path, help="Папка JSON с парным перемером mutual_reachable_3hop")
+    modes.add_argument("--manuscript-dir", type=Path, help="Папка для шести исторических рисунков рукописи")
+    args = parser.parse_args()
+    if args.remeasure_dir is not None:
+        from plot_paired_remeasure import plot_paired_remeasure
+
+        plot_paired_remeasure(args.remeasure_dir, FOLDERS, COLORS)
+        return
+    if args.manuscript_dir is not None:
+        plot_manuscript_figures(args.manuscript_dir)
+        return
+
     print("📂 Загружаю benchmark-файлы из трех папок: poor, medium, rich")
     
     all_data, all_user_counts = load_all_benchmarks()

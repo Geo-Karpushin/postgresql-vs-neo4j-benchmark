@@ -1,0 +1,268 @@
+{
+  "postgres": {
+    "mutual_reachable_3hop": {
+      "description": "Кол-во узлов, достижимых ОБОИМИ пользователями за ≤3 прыжка (двойной BFS)",
+      "iterations": 7,
+      "avg_results_count": 0,
+      "timeout_hits": 7,
+      "times": [],
+      "min_time": null,
+      "max_time": null,
+      "avg_time": null,
+      "std_time": null,
+      "attempts": [
+        {
+          "iteration": 1,
+          "pair": [
+            192547,
+            101926
+          ],
+          "warmup": true,
+          "status": "timeout",
+          "seconds": null
+        },
+        {
+          "iteration": 2,
+          "pair": [
+            190178,
+            379219
+          ],
+          "warmup": true,
+          "status": "timeout",
+          "seconds": null
+        },
+        {
+          "iteration": 3,
+          "pair": [
+            221781,
+            308219
+          ],
+          "warmup": false,
+          "status": "timeout",
+          "seconds": null
+        },
+        {
+          "iteration": 4,
+          "pair": [
+            182919,
+            230179
+          ],
+          "warmup": false,
+          "status": "timeout",
+          "seconds": null
+        },
+        {
+          "iteration": 5,
+          "pair": [
+            299145,
+            408479
+          ],
+          "warmup": false,
+          "status": "timeout",
+          "seconds": null
+        },
+        {
+          "iteration": 6,
+          "pair": [
+            28622,
+            428723
+          ],
+          "warmup": false,
+          "status": "timeout",
+          "seconds": null
+        },
+        {
+          "iteration": 7,
+          "pair": [
+            278201,
+            153696
+          ],
+          "warmup": false,
+          "status": "timeout",
+          "seconds": null
+        }
+      ]
+    }
+  },
+  "neo4j": {
+    "mutual_reachable_3hop": {
+      "description": "Кол-во узлов, достижимых ОБОИМИ пользователями за ≤3 прыжка",
+      "iterations": 7,
+      "avg_results_count": 1.0,
+      "times": [
+        70.13292830000137,
+        61.8908620000002,
+        65.03645790000155,
+        68.11483910000243,
+        64.94912570000088
+      ],
+      "min_time": 61.8908620000002,
+      "max_time": 70.13292830000137,
+      "avg_time": 66.02484260000128,
+      "std_time": 3.1807357739164535,
+      "ttfr_times": [
+        0.004,
+        0.005,
+        0.004,
+        0.004,
+        0.004
+      ],
+      "ttfr_avg": 0.0042,
+      "ttfr_min": 0.004,
+      "ttfr_max": 0.005,
+      "ttfr_std": 0.00044721359549995795,
+      "tail_after_first_times": [
+        70.12892830000136,
+        61.885862000000195,
+        65.03245790000155,
+        68.11083910000242,
+        64.94512570000087
+      ],
+      "tail_after_first_avg": 66.02064260000128,
+      "tail_after_first_min": 61.885862000000195,
+      "tail_after_first_max": 70.12892830000136,
+      "tail_after_first_std": 3.1810607120537475,
+      "attempts": [
+        {
+          "iteration": 1,
+          "pair": [
+            192547,
+            101926
+          ],
+          "warmup": true,
+          "status": "completed",
+          "seconds": null
+        },
+        {
+          "iteration": 2,
+          "pair": [
+            190178,
+            379219
+          ],
+          "warmup": true,
+          "status": "completed",
+          "seconds": null
+        },
+        {
+          "iteration": 3,
+          "pair": [
+            221781,
+            308219
+          ],
+          "warmup": false,
+          "status": "completed",
+          "seconds": 70.13292830000137
+        },
+        {
+          "iteration": 4,
+          "pair": [
+            182919,
+            230179
+          ],
+          "warmup": false,
+          "status": "completed",
+          "seconds": 61.8908620000002
+        },
+        {
+          "iteration": 5,
+          "pair": [
+            299145,
+            408479
+          ],
+          "warmup": false,
+          "status": "completed",
+          "seconds": 65.03645790000155
+        },
+        {
+          "iteration": 6,
+          "pair": [
+            28622,
+            428723
+          ],
+          "warmup": false,
+          "status": "completed",
+          "seconds": 68.11483910000243
+        },
+        {
+          "iteration": 7,
+          "pair": [
+            278201,
+            153696
+          ],
+          "warmup": false,
+          "status": "completed",
+          "seconds": 64.94912570000088
+        }
+      ]
+    }
+  },
+  "efficiency": {},
+  "metadata": {
+    "dataset": "x-large",
+    "docker_config": "poor",
+    "timestamp": 1796674153.235991,
+    "seed": 1117381266,
+    "count_only": false,
+    "measure_compute": false,
+    "database_metrics": {
+      "postgres": {
+        "users_count": 500000,
+        "friendships_count": 43468208
+      },
+      "neo4j": {
+        "users_count": 500000,
+        "friendships_count": 43468208
+      }
+    },
+    "testing_methodology": {
+      "user_selection": "fixed pairs sampled from all CSV users with edges",
+      "cache_avoidance": "different_pairs_per_iteration",
+      "warmup_iterations": 2,
+      "user_pair_generation": "seeded Python sample without replacement",
+      "count_only_mode": false,
+      "compute_profiling_mode": false,
+      "reported_time_model": "avg_time=end_to_end_full_fetch; ttfr=time_to_first_row; tail_after_first=avg_time-ttfr"
+    },
+    "query_inputs": [
+      [
+        192547,
+        101926
+      ],
+      [
+        190178,
+        379219
+      ],
+      [
+        221781,
+        308219
+      ],
+      [
+        182919,
+        230179
+      ],
+      [
+        299145,
+        408479
+      ],
+      [
+        28622,
+        428723
+      ],
+      [
+        278201,
+        153696
+      ]
+    ],
+    "dataset_size": {
+      "users_count": 500000,
+      "friendships_count": 43468208,
+      "avg_friends_per_user": 0,
+      "source": "postgres"
+    },
+    "config": {
+      "query_runs": {
+        "mutual_reachable_3hop": 7
+      }
+    }
+  }
+}

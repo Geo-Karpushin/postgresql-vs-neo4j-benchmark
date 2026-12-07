@@ -1,0 +1,610 @@
+{
+  "postgres": {
+    "shortest_path_length": {
+      "description": "Длина кратчайшего пути (BFS, глубина ≤5) — только метрика, без передачи пути",
+      "iterations": 4,
+      "avg_results_count": 1.0,
+      "times": [
+        4.702736141000059,
+        4.9886290800004645
+      ],
+      "min_time": 4.702736141000059,
+      "max_time": 4.9886290800004645,
+      "avg_time": 4.845682610500262,
+      "std_time": 0.20215683586053837,
+      "ttfr_times": [
+        4.702727775000312,
+        4.988616534999892
+      ],
+      "ttfr_avg": 4.845672155000102,
+      "ttfr_min": 4.702727775000312,
+      "ttfr_max": 4.988616534999892,
+      "ttfr_std": 0.20215388086071617,
+      "tail_after_first_times": [
+        8.365999747184105e-06,
+        1.2545000572572462e-05
+      ],
+      "tail_after_first_avg": 1.0455500159878284e-05,
+      "tail_after_first_min": 8.365999747184105e-06,
+      "tail_after_first_max": 1.2545000572572462e-05,
+      "tail_after_first_std": 2.9549998222162865e-06
+    },
+    "bfs_5hop": {
+      "description": "BFS 5-hop: кол-во уникальных пользователей в радиусе 5 прыжков",
+      "iterations": 3,
+      "avg_results_count": 1.0,
+      "times": [
+        76.786771563
+      ],
+      "min_time": 76.786771563,
+      "max_time": 76.786771563,
+      "avg_time": 76.786771563,
+      "std_time": 0.0,
+      "ttfr_times": [
+        76.78676115800044
+      ],
+      "ttfr_avg": 76.78676115800044,
+      "ttfr_min": 76.78676115800044,
+      "ttfr_max": 76.78676115800044,
+      "ttfr_std": 0.0,
+      "tail_after_first_times": [
+        1.040499955706764e-05
+      ],
+      "tail_after_first_avg": 1.040499955706764e-05,
+      "tail_after_first_min": 1.040499955706764e-05,
+      "tail_after_first_max": 1.040499955706764e-05,
+      "tail_after_first_std": 0.0
+    },
+    "mutual_reachable_3hop": {
+      "description": "Кол-во узлов, достижимых ОБОИМИ пользователями за ≤3 прыжка (двойной BFS)",
+      "iterations": 3,
+      "avg_results_count": 1.0,
+      "times": [
+        12.20122737299971
+      ],
+      "min_time": 12.20122737299971,
+      "max_time": 12.20122737299971,
+      "avg_time": 12.20122737299971,
+      "std_time": 0.0,
+      "ttfr_times": [
+        12.201214836999497
+      ],
+      "ttfr_avg": 12.201214836999497,
+      "ttfr_min": 12.201214836999497,
+      "ttfr_max": 12.201214836999497,
+      "ttfr_std": 0.0,
+      "tail_after_first_times": [
+        1.2536000213003717e-05
+      ],
+      "tail_after_first_avg": 1.2536000213003717e-05,
+      "tail_after_first_min": 1.2536000213003717e-05,
+      "tail_after_first_max": 1.2536000213003717e-05,
+      "tail_after_first_std": 0.0
+    },
+    "friends_of_friends": {
+      "description": "Поиск до 100 друзей друзей пользователя (2-hop), исключая прямые связи",
+      "iterations": 7,
+      "avg_results_count": 100.0,
+      "times": [
+        0.027071217999946384,
+        0.033185327999490255,
+        0.026104389000465744,
+        0.028213384000082442,
+        0.035207332000027236
+      ],
+      "min_time": 0.026104389000465744,
+      "max_time": 0.035207332000027236,
+      "avg_time": 0.029956330200002414,
+      "std_time": 0.004006202427498417,
+      "ttfr_times": [
+        0.027052657999774965,
+        0.033167997999953513,
+        0.02608773799966002,
+        0.02818092799952865,
+        0.03518203099974926
+      ],
+      "ttfr_avg": 0.029934270599733283,
+      "ttfr_min": 0.02608773799966002,
+      "ttfr_max": 0.03518203099974926,
+      "ttfr_std": 0.004005299508409708,
+      "tail_after_first_times": [
+        1.8560000171419233e-05,
+        1.7329999536741525e-05,
+        1.6651000805723015e-05,
+        3.2456000553793274e-05,
+        2.5301000277977437e-05
+      ],
+      "tail_after_first_avg": 2.2059600269130897e-05,
+      "tail_after_first_min": 1.6651000805723015e-05,
+      "tail_after_first_max": 3.2456000553793274e-05,
+      "tail_after_first_std": 6.7539078499705615e-06
+    },
+    "friend_recommendations": {
+      "description": "Топ-50 рекомендаций новых друзей на основе числа общих друзей",
+      "iterations": 7,
+      "avg_results_count": 50.0,
+      "times": [
+        0.04545442600010574,
+        0.07681608199982293,
+        0.0735755119994792,
+        0.06280401200001506,
+        0.0776053409999804
+      ],
+      "min_time": 0.04545442600010574,
+      "max_time": 0.0776053409999804,
+      "avg_time": 0.06725107459988067,
+      "std_time": 0.013542239139224898,
+      "ttfr_times": [
+        0.045437040999786404,
+        0.07672821100004512,
+        0.07355098199968779,
+        0.06278752700018231,
+        0.07757316999959585
+      ],
+      "ttfr_avg": 0.06721538619985949,
+      "ttfr_min": 0.045437040999786404,
+      "ttfr_max": 0.07757316999959585,
+      "ttfr_std": 0.013526081766402475,
+      "tail_after_first_times": [
+        1.738500031933654e-05,
+        8.787099977780599e-05,
+        2.4529999791411683e-05,
+        1.648499983275542e-05,
+        3.217100038455101e-05
+      ],
+      "tail_after_first_avg": 3.5688400021172126e-05,
+      "tail_after_first_min": 1.648499983275542e-05,
+      "tail_after_first_max": 8.787099977780599e-05,
+      "tail_after_first_std": 2.9848327979528027e-05
+    },
+    "cohort_analysis": {
+      "description": "Когортный анализ формирования дружеских связей в первый год",
+      "iterations": 5,
+      "avg_results_count": 72.0,
+      "times": [
+        3.60975114699977,
+        3.8912165530000493,
+        3.4960585029994036
+      ],
+      "min_time": 3.4960585029994036,
+      "max_time": 3.8912165530000493,
+      "avg_time": 3.6656754009997408,
+      "std_time": 0.20342839713070585,
+      "ttfr_times": [
+        3.609707394999532,
+        3.8911753089996637,
+        3.496017276999737
+      ],
+      "ttfr_avg": 3.6656333269996444,
+      "ttfr_min": 3.496017276999737,
+      "ttfr_max": 3.8911753089996637,
+      "ttfr_std": 0.20342873436679157,
+      "tail_after_first_times": [
+        4.375200023787329e-05,
+        4.124400038563181e-05,
+        4.122599966649432e-05
+      ],
+      "tail_after_first_avg": 4.2074000096666474e-05,
+      "tail_after_first_min": 4.122599966649432e-05,
+      "tail_after_first_max": 4.375200023787329e-05,
+      "tail_after_first_std": 1.4532186215053617e-06
+    }
+  },
+  "neo4j": {
+    "shortest_path_length": {
+      "description": "Длина кратчайшего пути (встроенный BFS Neo4j) — только метрика",
+      "iterations": 4,
+      "avg_results_count": 1.0,
+      "times": [
+        0.012418786000125692,
+        0.008796340999651875
+      ],
+      "min_time": 0.008796340999651875,
+      "max_time": 0.012418786000125692,
+      "avg_time": 0.010607563499888784,
+      "std_time": 0.0025614554243103427,
+      "ttfr_times": [
+        0.003,
+        0.002
+      ],
+      "ttfr_avg": 0.0025,
+      "ttfr_min": 0.002,
+      "ttfr_max": 0.003,
+      "ttfr_std": 0.0007071067811865475,
+      "tail_after_first_times": [
+        0.009418786000125693,
+        0.006796340999651875
+      ],
+      "tail_after_first_avg": 0.008107563499888785,
+      "tail_after_first_min": 0.006796340999651875,
+      "tail_after_first_max": 0.009418786000125693,
+      "tail_after_first_std": 0.0018543486431237958
+    },
+    "bfs_5hop": {
+      "description": "BFS 5-hop: кол-во уникальных пользователей в радиусе 5 прыжков",
+      "iterations": 3,
+      "avg_results_count": 1.0,
+      "times": [
+        10.85282232300051
+      ],
+      "min_time": 10.85282232300051,
+      "max_time": 10.85282232300051,
+      "avg_time": 10.85282232300051,
+      "std_time": 0.0,
+      "ttfr_times": [
+        0.002
+      ],
+      "ttfr_avg": 0.002,
+      "ttfr_min": 0.002,
+      "ttfr_max": 0.002,
+      "ttfr_std": 0.0,
+      "tail_after_first_times": [
+        10.850822323000509
+      ],
+      "tail_after_first_avg": 10.850822323000509,
+      "tail_after_first_min": 10.850822323000509,
+      "tail_after_first_max": 10.850822323000509,
+      "tail_after_first_std": 0.0
+    },
+    "mutual_reachable_3hop": {
+      "description": "Кол-во узлов, достижимых ОБОИМИ пользователями за ≤3 прыжка",
+      "iterations": 3,
+      "avg_results_count": 1.0,
+      "times": [
+        4.170442660000845
+      ],
+      "min_time": 4.170442660000845,
+      "max_time": 4.170442660000845,
+      "avg_time": 4.170442660000845,
+      "std_time": 0.0,
+      "ttfr_times": [
+        0.003
+      ],
+      "ttfr_avg": 0.003,
+      "ttfr_min": 0.003,
+      "ttfr_max": 0.003,
+      "ttfr_std": 0.0,
+      "tail_after_first_times": [
+        4.1674426600008445
+      ],
+      "tail_after_first_avg": 4.1674426600008445,
+      "tail_after_first_min": 4.1674426600008445,
+      "tail_after_first_max": 4.1674426600008445,
+      "tail_after_first_std": 0.0
+    },
+    "friends_of_friends": {
+      "description": "Поиск до 100 друзей друзей пользователя (2-hop), исключая прямые связи",
+      "iterations": 7,
+      "avg_results_count": 100.0,
+      "times": [
+        0.056129063999833306,
+        0.06350759599990852,
+        0.05237176300033752,
+        0.05718503800017061,
+        0.053581514000143216
+      ],
+      "min_time": 0.05237176300033752,
+      "max_time": 0.06350759599990852,
+      "avg_time": 0.056554995000078635,
+      "std_time": 0.004337569921119581,
+      "ttfr_times": [
+        0.002,
+        0.003,
+        0.002,
+        0.003,
+        0.003
+      ],
+      "ttfr_avg": 0.0026,
+      "ttfr_min": 0.002,
+      "ttfr_max": 0.003,
+      "ttfr_std": 0.0005477225575051661,
+      "tail_after_first_times": [
+        0.054129063999833305,
+        0.060507595999908514,
+        0.05037176300033752,
+        0.054185038000170604,
+        0.05058151400014321
+      ],
+      "tail_after_first_avg": 0.05395499500007863,
+      "tail_after_first_min": 0.05037176300033752,
+      "tail_after_first_max": 0.060507595999908514,
+      "tail_after_first_std": 0.004099991624455849
+    },
+    "friend_recommendations": {
+      "description": "Топ-50 рекомендаций новых друзей на основе количества общих соседей",
+      "iterations": 7,
+      "avg_results_count": 50.0,
+      "times": [
+        0.06033363500046107,
+        0.08606890699957148,
+        0.07262636199993722,
+        0.0652059330004704,
+        0.08916539099936927
+      ],
+      "min_time": 0.06033363500046107,
+      "max_time": 0.08916539099936927,
+      "avg_time": 0.07468004559996189,
+      "std_time": 0.012642461373146181,
+      "ttfr_times": [
+        0.002,
+        0.002,
+        0.002,
+        0.002,
+        0.003
+      ],
+      "ttfr_avg": 0.0022,
+      "ttfr_min": 0.002,
+      "ttfr_max": 0.003,
+      "ttfr_std": 0.00044721359549995795,
+      "tail_after_first_times": [
+        0.05833363500046107,
+        0.08406890699957148,
+        0.07062636199993721,
+        0.0632059330004704,
+        0.08616539099936926
+      ],
+      "tail_after_first_avg": 0.07248004559996188,
+      "tail_after_first_min": 0.05833363500046107,
+      "tail_after_first_max": 0.08616539099936926,
+      "tail_after_first_std": 0.012360791110272414
+    },
+    "cohort_analysis": {
+      "description": "Когортный анализ формирования дружеских связей в первый год",
+      "iterations": 5,
+      "avg_results_count": 72.0,
+      "times": [
+        33.03109389400015,
+        32.96365876100026,
+        32.80852332199993
+      ],
+      "min_time": 32.80852332199993,
+      "max_time": 33.03109389400015,
+      "avg_time": 32.93442532566678,
+      "std_time": 0.11412870009850352,
+      "ttfr_times": [
+        0.002,
+        0.002,
+        0.002
+      ],
+      "ttfr_avg": 0.002,
+      "ttfr_min": 0.002,
+      "ttfr_max": 0.002,
+      "ttfr_std": 0.0,
+      "tail_after_first_times": [
+        33.02909389400015,
+        32.96165876100026,
+        32.806523321999926
+      ],
+      "tail_after_first_avg": 32.93242532566678,
+      "tail_after_first_min": 32.806523321999926,
+      "tail_after_first_max": 33.02909389400015,
+      "tail_after_first_std": 0.11412870009850352
+    }
+  },
+  "efficiency": {
+    "friend_recommendations": {
+      "efficiency_coefficient": 0.9,
+      "neo4j_faster_times": 0.9,
+      "improvement_percentage": -11.0,
+      "postgres_time_ms": 67.25,
+      "neo4j_time_ms": 74.68,
+      "significance": "средняя",
+      "result_count_pg": 50.0,
+      "result_count_neo": 50.0
+    },
+    "cohort_analysis": {
+      "efficiency_coefficient": 0.11,
+      "neo4j_faster_times": 0.1,
+      "improvement_percentage": -798.5,
+      "postgres_time_ms": 3665.68,
+      "neo4j_time_ms": 32934.43,
+      "significance": "высокая",
+      "result_count_pg": 72.0,
+      "result_count_neo": 72.0
+    },
+    "bfs_5hop": {
+      "efficiency_coefficient": 7.08,
+      "neo4j_faster_times": 7.1,
+      "improvement_percentage": 85.9,
+      "postgres_time_ms": 76786.77,
+      "neo4j_time_ms": 10852.82,
+      "significance": "высокая",
+      "result_count_pg": 1.0,
+      "result_count_neo": 1.0
+    },
+    "shortest_path_length": {
+      "efficiency_coefficient": 456.81,
+      "neo4j_faster_times": 456.8,
+      "improvement_percentage": 99.8,
+      "postgres_time_ms": 4845.68,
+      "neo4j_time_ms": 10.61,
+      "significance": "высокая",
+      "result_count_pg": 1.0,
+      "result_count_neo": 1.0
+    },
+    "friends_of_friends": {
+      "efficiency_coefficient": 0.53,
+      "neo4j_faster_times": 0.5,
+      "improvement_percentage": -88.8,
+      "postgres_time_ms": 29.96,
+      "neo4j_time_ms": 56.55,
+      "significance": "высокая",
+      "result_count_pg": 100.0,
+      "result_count_neo": 100.0
+    },
+    "mutual_reachable_3hop": {
+      "efficiency_coefficient": 2.93,
+      "neo4j_faster_times": 2.9,
+      "improvement_percentage": 65.8,
+      "postgres_time_ms": 12201.23,
+      "neo4j_time_ms": 4170.44,
+      "significance": "высокая",
+      "result_count_pg": 1.0,
+      "result_count_neo": 1.0
+    },
+    "_summary": {
+      "average_efficiency": 78.06,
+      "median_efficiency": 1.92,
+      "max_efficiency": 456.81,
+      "min_efficiency": 0.11,
+      "neo4j_wins_count": 3,
+      "postgres_wins_count": 3,
+      "total_comparisons": 6,
+      "overall_winner": "Neo4j",
+      "performance_advantage": "7706.0%"
+    }
+  },
+  "metadata": {
+    "dataset": "large",
+    "docker_config": "rich",
+    "timestamp": 1778939171.4426312,
+    "seed": 1117381265,
+    "count_only": false,
+    "measure_compute": false,
+    "database_metrics": {
+      "postgres": {
+        "users_count": 250000,
+        "friendships_count": 15473592,
+        "users_with_friends": 244738,
+        "unique_friends": 249999,
+        "avg_friends_per_user": 1.0,
+        "age_distribution": {
+          "min": 18,
+          "max": 69,
+          "avg": 43.449692,
+          "median": 43.0
+        }
+      },
+      "neo4j": {
+        "users_count": 250000,
+        "friendships_count": 15473592,
+        "avg_friends_per_user": 123.78873600000287,
+        "min_friends": 37,
+        "max_friends": 6932
+      }
+    },
+    "testing_methodology": {
+      "user_selection": "neo4j_generated_same_pairs_both_dbs",
+      "cache_avoidance": "different_pairs_per_iteration",
+      "warmup_iterations": 2,
+      "user_pair_generation": "neo4j_optimized",
+      "count_only_mode": false,
+      "compute_profiling_mode": false,
+      "reported_time_model": "avg_time=end_to_end_full_fetch; ttfr=time_to_first_row; tail_after_first=avg_time-ttfr"
+    },
+    "user_pairs": {
+      "shortest_path_length": {
+        "total_pairs": 4,
+        "unique_pairs": 4,
+        "sample_pairs": [
+          [
+            8032,
+            2480
+          ],
+          [
+            6332,
+            2502
+          ],
+          [
+            9359,
+            7751
+          ]
+        ]
+      },
+      "bfs_5hop": {
+        "total_pairs": 3,
+        "unique_pairs": 3,
+        "sample_pairs": [
+          [
+            734,
+            3675
+          ],
+          [
+            8467,
+            5728
+          ],
+          [
+            8574,
+            8088
+          ]
+        ]
+      },
+      "mutual_reachable_3hop": {
+        "total_pairs": 3,
+        "unique_pairs": 3,
+        "sample_pairs": [
+          [
+            1381,
+            8203
+          ],
+          [
+            3303,
+            1088
+          ],
+          [
+            5874,
+            4174
+          ]
+        ]
+      },
+      "friends_of_friends": {
+        "total_pairs": 7,
+        "unique_pairs": 7,
+        "sample_pairs": [
+          [
+            5637,
+            4553
+          ],
+          [
+            9546,
+            9533
+          ],
+          [
+            9640,
+            768
+          ]
+        ]
+      },
+      "friend_recommendations": {
+        "total_pairs": 7,
+        "unique_pairs": 7,
+        "sample_pairs": [
+          [
+            7375,
+            1044
+          ],
+          [
+            3968,
+            3864
+          ],
+          [
+            6983,
+            9724
+          ]
+        ]
+      },
+      "_statistics": {
+        "total_generated": 24,
+        "unique_pairs": 24,
+        "generation_time": 0.9058067798614502,
+        "source": "neo4j"
+      }
+    },
+    "dataset_size": {
+      "users_count": 250000,
+      "friendships_count": 15473592,
+      "avg_friends_per_user": 1.0,
+      "source": "postgres"
+    },
+    "config": {
+      "query_runs": {
+        "shortest_path_length": 4,
+        "bfs_5hop": 3,
+        "mutual_reachable_3hop": 3,
+        "friends_of_friends": 7,
+        "friend_recommendations": 7,
+        "cohort_analysis": 5
+      }
+    }
+  }
+}
